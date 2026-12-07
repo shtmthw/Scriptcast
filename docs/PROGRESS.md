@@ -87,3 +87,45 @@ One entry per Claude Code session, newest last (see CLAUDE.md).
 
 **PLAN.md edits**
 - None.
+
+## 2026-12-08 · Phase 3: ElevenLabs client · done (live Hindi check is the owner's)
+
+**Files changed**
+- New `internal/eleven/client.go`: `Client` and `New(baseURL, apiKey)`. Base URL from `SCRIPTCAST_ELEVENLABS_BASE_URL` (default `https://api.elevenlabs.io`). It must be https; plain http is allowed only to loopback, for tests. The HTTP client has timeouts, uses TLS 1.2 or newer and follows no redirects. It retries 429 and 5xx answers 3 times, honouring `Retry-After`.
+- New `internal/eleven/errors.go`: `APIError`, `ErrorCode`, `IsMissingPermission`, and a tolerant parser for error bodies.
+- New `internal/eleven/account.go`: `Voices` (all pages), `Models`, `FindModel`, `Subscription`, `SupportsStitching`, `SupportsLanguageCode`.
+- New `internal/eleven/tts.go`: `Speak(SpeechRequest) (*Speech, error)`. It splits the text, voices the chunks in order with stitching, checks each answer is MP3, and joins them with `mp3.Join`.
+- New `internal/eleven/resolve.go`: `IsVoiceID`, `ResolveVoice`, `VoiceError`.
+- New `internal/eleven/eleventest/eleventest.go`: a fake ElevenLabs API, reusable by the Phase 6 end-to-end test. It records a violation, and answers 400, when stitching or any other request rule is broken.
+- Tests, all new: `internal/eleven/tts_test.go`, `account_test.go`, `resolve_test.go`, `live_test.go` (opt-in), and `cmd/scriptcast/eleven_test.go`.
+- New `cmd/scriptcast/eleven.go`: the `voices`, `models` and `quota` commands. Changed `cmd/scriptcast/app.go` (they are wired in and listed in help) and `cli_test.go` (the not-built test drops them).
+- `internal/eleven/chunk.go`: the package doc comment moved to `client.go`. No code change.
+
+**Tests run**
+- `gofmt -l .`: clean. `go vet ./...`: clean for linux/amd64, linux/arm64, darwin/arm64, darwin/amd64. Test binaries for `internal/eleven` build for darwin/arm64 and darwin/amd64.
+- `go test ./...` and `go test -race ./...`: pass. 120 top-level tests pass (45 new), 3 skipped: `TestLiveBackend` (Phase 1) plus the new opt-in `TestLiveAccount` and `TestLiveHindiTwoParagraphs`.
+- "Done when", mock: `TestSpeakStitchesAtMostThreePreviousRequestIDsNewestLast` covers eleven_multilingual_v2, eleven_flash_v2_5 and eleven_v4 with 6 chunks. Request k sends exactly the previous min(3, k−1) issued IDs, oldest first and newest last. The first request has no `previous_request_ids` field. `TestSpeakSendsNoPreviousRequestIDsOnElevenV3` checks that no eleven_v3 request has the field. The fake also checks every request on its own: at most 3 IDs, which must be the latest issued IDs in issue order, and none on eleven_v3. `TestMockRejectsBrokenStitching` proves the fake catches 4 IDs, newest first, stale IDs, unknown IDs, and any list (even empty) on eleven_v3.
+- Other coverage: IDs aged past 110 minutes are dropped; a missing `request-id` header gives one warning; request shape (path, `output_format`, `xi-api-key`, JSON body, `language_code` only where supported); the 5,000-character cap; MP3 joining; retries (Retry-After as seconds or a date, capped at 2 minutes, backoff of 1, 2 and 4 s, giving up after 4 attempts); error-code mapping; the key redacted from error text; no redirects followed; cancelling during backoff or a slow request returns in well under 2 s; voices paging and a repeated-token guard; the models limit field and its fallback; credits; and voice name resolution.
+- Mutation checks: each change below made at least one test fail. Sending more than 3 IDs, newest first, or the oldest three; stitching on eleven_v3; no age limit; never stitching; `language_code` to multilingual v2; ignoring Retry-After; no retry on 429 or on 5xx; no missing-permission detection; no key redaction. Two mutants survived, and neither changes behaviour. An empty slice on the first request is dropped by `omitempty`, so the JSON is identical. Moving the missing-permission case below the 401 case still yields `eleven_auth`.
+- Smoke test of the built binary, with a fake key in the env override so the keyring was not read. `models --json` against a closed port gives an error event and exit 1. An http base URL to a non-loopback host gives exit 2 and names the variable.
+- Not run (owner checks): `TestLiveAccount` and `TestLiveHindiTwoParagraphs` against the real API, and `voices`/`models`/`quota` with the real key.
+
+**Verify rows (ElevenLabs)**
+- Confirmed in the docs: `POST /v1/text-to-speech/{voice_id}` with `xi-api-key`, `output_format` as a query parameter, and `language_code` not supported on multilingual v2. Stitching: at most 3 `previous_request_ids` (more gives 400), newest last, under 2 hours old, not on eleven_v3. `GET /v1/models` returns a bare array whose limit field is now `maximum_text_length_per_request`; `max_characters_request_subscribed_user` is deprecated. `GET /v2/voices`: `page_size` at most 100, `has_more` and `next_page_token`. Subscription: `character_count`, `character_limit`, `next_character_count_reset_unix`, `tier`, `status`.
+- `request-id`: appears only in the stitching guide's code, which also mentions `character-cost`. The live Hindi test fails if either request lacks it, and logs the character-cost totals.
+- Error body shape (`{"detail":{"status","message"}}`, statuses `invalid_api_key`, `quota_exceeded`, `missing_permissions`, `voice_not_found`) is from memory. The docs' errors page returned 403, and the reference documents only 422. The parser also accepts `detail.code`, a string `detail`, FastAPI lists and plain text.
+
+**Assumptions**
+- `voices --json` data: `{"voices":[{voice_id, name, category, description, labels, preview_url}]}`, every page, sorted by name (case-insensitive). `models --json` data: `{"models":[{model_id, name, description, max_characters, languages:[{language_id,name}], supports_stitching, supports_language_code}]}`, text-to-speech models only, in API order. `max_characters` is 0 when ElevenLabs gives no limit.
+- `quota --json` data: `{"available":true, tier, character_count, character_limit, characters_left, next_reset_unix, status, can_extend}`. A key without `user_read` gives `{"available":false,"message":…}` with exit 0 and no error event: the plan says "skip quietly", so the GUI hides the credits line.
+- Exit codes and errors for these commands. No key stored: `eleven_auth` error, exit 2 (a config error). A bad base URL: exit 2. Rejected key, missing permission or no credits: `eleven_auth` or `eleven_quota`, exit 1. Network failure: exit 1 with no code. Retries appear as `log` events.
+- Error-code mapping. A permission problem → `eleven_auth`. A status containing quota or credit, or HTTP 402 → `eleven_quota`. `voice_not_found`, or a bare 404 from text-to-speech → `voice_not_found`. Any other 401 or 403 → `eleven_auth`. Everything else has no code.
+- Retries: only 429 and 5xx, as the plan says. Network errors and a broken audio download are not retried, because a TTS request the server finished may already have been charged.
+- `language_code` is withheld from eleven_multilingual_v2, eleven_multilingual_v1 and eleven_monolingual_v1. Other models get it; the API ignores it where unsupported.
+- Stitching is off for `eleven_v3` and any `eleven_v3_*` model. Request IDs are dated when their answer arrives and dropped after 110 minutes, a margin under the API's 2 hours.
+- Voice resolution, as the plan says. Exactly 20 ASCII letters and digits counts as an ID and is used as is (no lookup needed). Otherwise the first rule with any match decides: exact name, then the part before `" - "`, then prefix. Two or more matches is an error listing every name and ID; the GUI code is `voice_not_found` for both cases.
+- `Speech` reports code points sent and the `character-cost` header total side by side. The plan's "check against the character-cost header" is left to Phase 6 to warn on, after the live test shows how the header relates to cheaper models (e.g. Flash).
+- Limits: 64 MB of audio per request, 16 MB per JSON answer. 1 minute per attempt for GETs; 5 minutes overall per text-to-speech request (4 minutes to the first header).
+
+**PLAN.md edits**
+- "API facts to build against": the `request-id` row now records what the docs show and points to the live test (still marked **verify live**). The `/v1/models`, `/v2/voices` and `/v1/user/subscription` row is updated to the current field names, with links; it is no longer marked verify. A new row records the error-body shape as from memory, marked **verify**.

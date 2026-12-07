@@ -1,5 +1,5 @@
-// Package eleven talks to ElevenLabs. This file splits a script into
-// text-to-speech requests.
+// This file splits a script into text-to-speech requests.
+
 package eleven
 
 import (
