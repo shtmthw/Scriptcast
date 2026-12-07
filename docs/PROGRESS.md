@@ -58,3 +58,32 @@ One entry per Claude Code session, newest last (see CLAUDE.md).
 
 **PLAN.md edits**
 - None.
+
+## 2026-12-08 · Phase 2: parser, chunker, MP3 joiner · done
+
+**Files changed** (all new)
+- `internal/script/script.go`, `script_test.go`: `Parse(name, data)` and `ParseFile(path)` return a `Script` (title, voice, model, language, WhatsApp and email lists, text, code-point count, warnings) or a `*script.Error` with the file name and line number. Also `SplitList` (comma lists) and `Characters` (code points).
+- `internal/eleven/chunk.go`, `chunk_test.go`: `ChunkLimit(modelMax)` and `Split(text, limit)`.
+- `internal/mp3/mp3.go`, `mp3_test.go`, `ffmpeg_test.go`: `Parse(data)` returns an `Audio` (frames only, frame count, sample rate, channels, `Duration()`); `Join(parts...)` concatenates the chunks.
+
+**Tests run**
+- `gofmt -l .`: clean. `go vet ./...`: clean for linux/amd64, linux/arm64, darwin/arm64, darwin/amd64.
+- `go test ./...` and `go test -race ./...`: pass. 75 top-level tests pass (16 new, with 81 subtests), 1 skipped (`TestLiveBackend`, opt-in from Phase 1).
+- "Done when", table tests: `TestParse` covers a header with every key, no header, `---` inside a body with and without a header, BOM, CRLF, BOM plus CRLF, lone CR, trailing whitespace, a misspelled key, repeated keys, and Hindi. `TestParseErrors` covers an empty title, empty text, a missing title, a bad language, NUL, UTF-16, invalid UTF-8 and over 1 MB. `TestSplit` covers Hindi danda splits (with and without a space after `।`, the double danda `॥`, Bengali `।`), plus paragraph, sentence, line-break, word and hard-cut fallbacks. `TestSplitInvariants` checks 320 generated texts: no text is lost or reordered, and every chunk fits.
+- "Done when", ffmpeg: `TestJoinFFmpegFiles` makes two MP3s with ffmpeg n9.0.2 (libmp3lame, 1.3 s and 2.2 s, each with an ID3v2 tag and an Info/LAME header, one with ID3v1 too), joins them, and runs ffprobe. At mp3_44100_128 mono: inputs 1.300000 s + 2.200000 s = 3.500000 s, joined 3.578688 s, a difference of 0.079 s (pass, limit 0.1 s). mp3_44100_192 stereo: joined 3.578708 s (pass). In all three formats, the joined ffprobe duration matches the frame count within 0.1 ms, and `ffmpeg -v error` decodes the joined file with no errors.
+- Mutation checks: each change below made at least one test fail. Removing the danda as a sentence end; skipping BOM stripping; skipping CRLF conversion; breaking `---` detection; dropping the misspelled-key guard; dropping the paragraph preference; dropping the combining-mark guard; keeping the Info/Xing/VBRI frame; not skipping ID3v2 by size; not confirming the first frame.
+
+**Assumptions**
+- Header: the separator is the first line whose trimmed text is `---`. Keys may have spaces around them, and values may contain colons. Repeated `whatsapp`/`email` lines add up; any other repeated key keeps the last value, with a warning. An empty optional value means unset. Suppose the block above `---` has a known key but also a line that isn't one (for example, a misspelled key). Then, as the plan says, the whole file is script, and a warning names that line, because otherwise the header would be voiced without notice.
+- Text: UTF-16 (BOM), NUL bytes and invalid UTF-8 are refused with "save it as UTF-8 text". Lone CR is turned into LF as well as CRLF. Trailing whitespace is trimmed on every line, and the text is trimmed at both ends. Empty text is an error. The 1 MB limit is 1,048,576 bytes, and `ParseFile` reads no more than that plus one byte.
+- `language` must be two ASCII letters and is stored lower case. `voice` and `model` are stored as written; Phase 3 resolves them. `SplitList` only splits, trims and drops empty items and exact repeats. Phone normalising and email checks are Phase 5.
+- The title is not sanitised for local file names here. That belongs where `<title>.mp3` is saved (Phase 6, and it is on the Phase 10 checklist).
+- Chunker: greedy, so each chunk is as long as the limit allows. It ends at the last paragraph break in reach (a whitespace run with two or more newlines), else the last sentence end, else the last space, else a hard cut. Sentence ends beyond the plan's list: `…`, `॥`, and a single line break. `.` `!` `?` `…` count only before whitespace, so `3.14` and URLs stay whole. A danda needs no space after it. Closing quotes and brackets stay with their sentence. A hard cut never lands just before a combining mark (vowel sign, virama). There is no minimum chunk size, so a short paragraph followed by one longer than the limit becomes its own request.
+- MP3: Layer III only (MPEG-1, 2 and 2.5). Free-format bitrate is not supported. ID3v2 tags are skipped by their declared size (several in a row, with footers). Xing/Info is looked for after the side info, and 2 bytes later after a CRC. VBRI is looked for at byte 36, in the first frame only. Junk is skipped by finding a frame followed by another frame of the same format. A trailing tag (ID3v1, APE, Lyrics3) or a truncated last frame ends the stream. The first frame of a chunk counts only if another frame follows it (or it ends the file), so stray 0xFF bytes are not taken for audio. All chunks must share sample rate and channel count, otherwise "chunk N is X Hz mono but chunk 1 is …".
+- The joined file has no ID3 tag and no new Xing/Info header, as the plan says. That is exact for constant-bitrate streams (all ElevenLabs `mp3_*` formats are CBR). A VBR source would need a fresh Xing header for some players.
+- Each chunk keeps its own encoder delay and padding, so about 25 to 50 ms of near-silence sits at each join at 44.1 kHz. This is why the joined file is 0.079 s longer than the two inputs' gapless durations. At 22.05 kHz the extra time is 50 to 76 ms per chunk, so `mp3_22050_32` is checked only against the frame-exact duration.
+- `TestJoinFFmpegFiles` needs `ffmpeg` (with libmp3lame) and `ffprobe` on PATH. Without them it skips, unless `SCRIPTCAST_REQUIRE_FFMPEG` is set, in which case it fails. Phase 9 CI should install ffmpeg and set that variable.
+- Not done: `examples/Sample Episode.txt`. No phase assigns it, and the plan's sample `whatsapp: +8801712345678` looks like a real Bangladeshi mobile number. In Cloud API mode, running the sample would message a stranger.
+
+**PLAN.md edits**
+- None.
