@@ -1,0 +1,438 @@
+# Scriptcast build plan: Script → ElevenLabs → Drive → WhatsApp/Mail
+
+Dec 8, 2026 · matt
+
+## Goal and scope
+
+Scriptcast turns a video script (`.txt`) into an ElevenLabs voiceover, files the MP3 and script in a Google Drive folder named after the title, and sends the folder link to a WhatsApp number or email. It ships as a native macOS app (Tahoe 26) and an Arch Linux app, each installed with one shell command. "Scriptcast" is a working name.
+
+The four steps, from the handwritten flow:
+
+1. **Input:** a script `.txt` plus the recipient's WhatsApp number or email.
+2. **Voice:** the script runs through the user's ElevenLabs account, with the voice named in the file or picked in the GUI.
+3. **Drive:** the MP3 and the script go into a new or existing Drive folder named after the script's title (title = video/topic).
+4. **Deliver:** the folder link goes to the WhatsApp number or email.
+
+Primary users are the agency's editors on Macs, who are not developers. So: a prebuilt app with no Xcode needed, plain-language errors, and every account connected from a Settings window.
+
+**In v1:** several `.txt` files in one run; long scripts split automatically; re-running a title updates its files instead of duplicating them; a local MP3 copy saved next to the script.
+
+**Not in v1:** Windows, audio editing, scheduling, a shared server, unofficial WhatsApp automation (reasons in the WhatsApp section).
+
+## Architecture
+
+One Go core runs every step; the apps are thin native shells.
+
+```mermaid
+flowchart LR
+    mac["<b>macOS app</b><br/>SwiftUI, Tahoe 26"]
+    arch["<b>Arch Linux app</b><br/>Qt (PySide6), KDE"]
+    term["<b>Terminal or cron</b><br/>Same CLI, headless"]
+
+    subgraph core["scriptcast core (Go binary)"]
+        direction TB
+        s1["1. Parse script, recipients"] --> s2["2. Voiceover via ElevenLabs"]
+        s2 --> s3["3. Drive folder and upload"]
+        s3 --> s4["4. Send link: WhatsApp, mail"]
+        s4 ~~~ infra["OAuth with PKCE, secrets store<br/>Emits one JSON event per line"]
+    end
+
+    eleven["<b>ElevenLabs API</b><br/>Voices, text-to-speech"]
+    drive["<b>Google Drive API</b><br/>OAuth, folders, sharing"]
+    wa["<b>WhatsApp</b><br/>Cloud API or wa.me link"]
+    mail["<b>Email</b><br/>Drive invite or SMTP"]
+    keys["<b>Keychain or Secret Service</b><br/>API key, tokens, passwords"]
+
+    mac <--> core
+    arch <--> core
+    term <--> core
+    core -- HTTPS --> eleven
+    core --> drive
+    core --> wa
+    core --> mail
+    core <--> keys
+```
+
+*architecture · 3 front ends, 1 core, 4 services*
+
+Each app spawns the core, passes secrets on stdin, and reads one JSON event per line. Only the core talks to the outside services and the keychain.
+
+### Why this shape
+
+- One pipeline, one OAuth flow and one secrets layer, so both apps behave the same and tests cover the logic once.
+- Go cross-compiles static binaries (`CGO_ENABLED=0`) for darwin arm64/amd64 and linux amd64/arm64 from any machine.
+- SwiftUI is the native toolkit on macOS. Qt follows Breeze on KDE Plasma, your desktop.
+- Standard library only: fewer packages to trust and nothing to vendor.
+- The CLI runs headless for free (cron, SSH, batch jobs).
+
+**Rejected:** Electron, Tauri or Wails (web views, not native); Fyne (non-native look); writing the pipeline twice in Swift and Python (two copies to keep in sync).
+
+## Script file format
+
+A script is a UTF-8 `.txt` with an optional header above a line containing only `---`. Without a header, the whole file is the script and the title is the file name minus `.txt`.
+
+```text
+title: Agentic AI Ep 3 - Tool Calling
+voice: Rachel
+model: eleven_multilingual_v2
+language: hi
+whatsapp: +8801712345678
+email: editor@example.com, owner@example.com
+---
+Script body starts here...
+```
+
+- Keys are case-insensitive. Known keys: `title`, `voice`, `model`, `language`, `whatsapp`, `email`.
+- The top block counts as a header only if every line before `---` is blank or a known `key: value`. Otherwise the whole file is script, so a body that contains `---` is safe.
+- Strip a UTF-8 BOM, turn CRLF into LF, trim trailing whitespace.
+- `title` overrides the file name and becomes the Drive folder name. An empty title is an error.
+- `voice` is a voice name or a 20-character voice ID. A voice picked in the GUI wins only when the user changes the picker away from "From file".
+- `whatsapp` and `email` take comma-separated lists. They prefill the GUI fields, which stay editable.
+- `language` is an ISO 639-1 code, sent as `language_code` only to models that accept it (not `eleven_multilingual_v2`).
+- Ship `examples/Sample Episode.txt` with every key filled in.
+
+## The flow of each step
+
+Each script runs four steps in order. A failure stops that script, names the failed step and its cause, and the rest of the batch carries on.
+
+1. **Parse**
+   - Read the file and parse the header (previous section). Count characters as Unicode code points, then check that count against the character-cost header ElevenLabs returns.
+   - Normalise recipients. A number starting with `0` needs the "Default country code" setting (for example `880`). Without it, fail with a message that says exactly that.
+   - Before spending credits, show an estimate: characters, number of requests, credits left (`GET /v1/user/subscription`; skip quietly if the key lacks permission).
+2. **Voiceover (ElevenLabs)**
+   - Resolve the voice. A 20-character ID is used as is. A name is matched case-insensitively against the account's voices: exact, then the part before `" - "`, then a unique prefix. Ambiguous names fail and list the matches.
+   - Split the text under the model's per-request limit, capped at 5,000 characters per request for steadier calls. Split on paragraphs, then sentence ends (`.` `!` `?` and the danda `।`), then words.
+   - Send chunks in order. Pass the last three `request-id` values as `previous_request_ids` so the voice stays continuous (skip on `eleven_v3`).
+   - Retry 429 and 5xx up to 3 times with backoff, honouring `Retry-After`. A 401 means a bad API key.
+   - Join the chunks: drop ID3 tags and the Xing/Info/VBRI header frame from each chunk, then concatenate the audio frames. Otherwise some players report only the first chunk's length.
+   - Save `<title>.mp3` next to the script (setting, on by default).
+3. **Drive**
+   - Find the folder by exact name under the configured parent (default: My Drive root), or create it.
+   - Upload `<title>.mp3` and `<title>.txt` with resumable upload. If a file of that name is already in the folder, add a new revision instead of a duplicate.
+   - Share by setting. Default `auto`: each email recipient gets viewer access; if any WhatsApp recipient exists, also turn on "anyone with the link can view", because a phone number has no Google identity. Other modes: `anyone_with_link`, `private`.
+   - Output: folder ID and `https://drive.google.com/drive/folders/<id>`.
+4. **Deliver**
+   - Email, default: a Drive share invite. The permission call with `sendNotificationEmail=true` and a custom message makes Google send the email, so no mail setup or extra scope is needed. Optional SMTP mode sends a custom email instead.
+   - WhatsApp: Cloud API template (fully automatic) or click-to-chat (WhatsApp opens with the message typed; the user presses Send). See the WhatsApp section.
+   - Message template uses `{title}` and `{link}`. Default: `The voiceover for "{title}" is ready: {link}`.
+   - Report each recipient as sent, opened (click-to-chat, waiting for Send) or failed with the reason.
+
+## Connecting accounts
+
+The user connects all accounts in the app's Settings window. Secrets live only in the OS keychain: never in command arguments, logs, events or the config file.
+
+| Account | How the user connects | What is stored, where |
+|---|---|---|
+| ElevenLabs | Paste the API key, press Test (lists voices). Recommend a restricted key: text-to-speech, voices read, user read. | API key, keychain |
+| Google Drive | Press "Connect Google Drive", approve in the browser, return to "Connected as name@gmail.com" (from Drive `about.get`). | Token JSON, keychain; client ID, config |
+| WhatsApp (Cloud API mode) | Paste phone number ID, permanent token, template name and language. Press "Send test". | Token, keychain |
+| Email (SMTP mode, optional) | Host, port, user, app password, from address. Press "Send test". | Password, keychain |
+
+### Google sign-in (installed-app OAuth)
+
+- Every install needs a Google Cloud OAuth client of type "Desktop app" with the Drive API enabled. Support two sources: client ID and secret baked into release builds through `-ldflags -X` from CI secrets (never committed), or a `client_secret.json` the user imports in Settings. Baked-in is the agency default.
+- Flow: listen on `127.0.0.1` on a random port; open the browser to Google with PKCE (S256), a random `state`, `access_type=offline` and `prompt=consent`; check `state`; exchange the code; store tokens. Time out after 5 minutes; Cancel kills the process.
+- Scope: `drive.file` only. It is non-sensitive, and the app sees only files and folders it created. A same-named folder the user made by hand stays invisible, so the app makes its own. An optional "Full Drive access" toggle switches to the `drive` scope, which is restricted and needs Google verification for public use.
+- While the Google Cloud app is in Testing, refresh tokens expire 7 days after consent. Publish the app to avoid weekly reconnects. The core turns `invalid_grant` into "Google connection expired, reconnect in Settings".
+- Disconnect revokes the token at Google and deletes it from the keychain.
+
+### Secret storage
+
+- **macOS:** login Keychain through `/usr/bin/security`. Write by piping `add-generic-password -U -s Scriptcast -a <name> -w <base64 value>` into `security -i` on stdin, so the secret never appears in `ps`. Read with `find-generic-password -w`. Read back after every write to confirm it stuck.
+- **Arch:** Secret Service through `secret-tool` (libsecret), which reads the value from stdin. On Plasma 6, KWallet serves this API once "Use KWallet for the Secret Service interface" is on in System Settings ([Arch wiki](https://wiki.archlinux.org/title/KDE_Wallet)). gnome-keyring or KeePassXC also work.
+- **No Secret Service:** fall back to a 0600 file in `~/.config/scriptcast/`, and show a warning banner in the GUI.
+- **Headless override:** `SCRIPTCAST_SECRET_<NAME>` environment variables, read-only.
+
+## How automated WhatsApp messaging works
+
+Fully automatic sending needs Meta's official WhatsApp Cloud API and one pre-approved template message. The zero-setup option opens WhatsApp with the message already typed, and the user taps Send. Build both, and default to click-to-chat until the agency's Meta account is ready.
+
+| Option | How it sends | Setup | Cost | Risk | Verdict |
+|---|---|---|---|---|---|
+| Cloud API (official) | Core POSTs a template to `graph.facebook.com/v26.0/<phone-number-id>/messages` | Meta business account, an app, a WhatsApp business number, a permanent token, one approved template | Per delivered template message | None | **Build:** "Automatic" mode |
+| Click-to-chat link | Opens `whatsapp://send?phone=…&text=…` or `https://wa.me/<digits>?text=…` | None | Free | None; one tap per recipient | **Build:** default mode |
+| Unofficial WhatsApp Web scripting (whatsapp-web.js, Baileys) | Pairs a personal WhatsApp by QR and drives it | QR pairing, Node sidecar | Free | Against WhatsApp's terms; the number can be banned; breaks on WhatsApp updates | **Don't build** |
+| Twilio or another provider | Same Cloud API rules behind a vendor | Vendor account plus Meta approval | Meta fee plus markup | None | Not needed |
+
+### Cloud API rules the design follows
+
+- A 24-hour customer service window opens only when the recipient messages the business. Outside it, only pre-approved templates are delivered, so the core always sends a template ([Meta: sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages)).
+- `to` takes the plus sign and country code, such as `+8801712345678`. Without the plus, Meta prepends the business number's own country code, which can misdeliver.
+- Template to create in WhatsApp Manager, category Utility, language English: `The voiceover for {{1}} is ready. Open the folder: {{2}}`. `{{1}}` is the title, `{{2}}` the folder link. Alternative: a URL button with a dynamic suffix, `https://drive.google.com/drive/folders/{{1}}`.
+- Use a System User permanent token from Business settings. The App Dashboard token is short-lived.
+- Graph API version is a setting, default `v26.0` (the version in Meta's current examples).
+- Pricing: templates are billed per delivered message since July 1, 2025. From October 1, 2026, utility templates inside an open window are billed again ([Meta pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing)). Check the Bangladesh rate card before turning Automatic mode on.
+
+Request the core sends:
+
+```json
+{"messaging_product": "whatsapp", "to": "+8801712345678", "type": "template",
+ "template": {"name": "voiceover_ready", "language": {"code": "en"},
+  "components": [{"type": "body", "parameters": [
+    {"type": "text", "text": "Agentic AI Ep 3 - Tool Calling"},
+    {"type": "text", "text": "https://drive.google.com/drive/folders/<id>"}]}]}}
+```
+
+### Click-to-chat behaviour
+
+- **macOS:** if `/Applications/WhatsApp.app` exists, `open "whatsapp://send?phone=<digits>&text=<urlencoded>"`; otherwise open the wa.me link.
+- **Arch:** `xdg-open` the wa.me link, which lands in WhatsApp Web (WhatsApp has no official Linux app).
+- Phone digits for links: country code plus number, no plus sign.
+- Report the status as "opened, press Send".
+
+## API facts to build against
+
+These facts were checked against vendor docs on the date above. Rows marked **verify** come from memory; Claude Code should confirm them in the phase that uses them.
+
+| API | Fact | Source |
+|---|---|---|
+| ElevenLabs | `POST https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128`, header `xi-api-key`, body `text`, `model_id` (default `eleven_multilingual_v2`). Response body is the audio. | [TTS reference](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) |
+| ElevenLabs | MP3 formats run from `mp3_22050_32` to `mp3_44100_192`; 192 kbps needs Creator tier or higher, so default to 128. | [TTS reference](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) |
+| ElevenLabs | `language_code` is ignored by models that lack it and is not supported on multilingual v2. | [TTS reference](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) |
+| ElevenLabs | `previous_request_ids`: at most 3, newest last, under 2 hours old, not on `eleven_v3`. `previous_text` is ignored when IDs are sent. | [Request stitching](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/request-stitching) |
+| ElevenLabs | The `request-id` response header carries the ID; the stitching guide reads it, the TTS reference doesn't list it. **verify** | [Request stitching](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/request-stitching) |
+| ElevenLabs | Characters per request: `eleven_v4` 100,000; `eleven_flash_v2_5` 40,000; `eleven_flash_v2` 30,000 (English only); `eleven_multilingual_v2` 10,000; `eleven_v3` 5,000. All but `eleven_flash_v2` support Hindi. | [Models](https://elevenlabs.io/docs/models) |
+| ElevenLabs | Read limits at runtime from `GET /v1/models` (`max_characters_request_subscribed_user`); voices from `GET /v2/voices` (paged); credits from `GET /v1/user/subscription`. **verify field names** | API reference |
+| Google | Apps in Testing: refresh tokens expire 7 days after consent; at most 100 test users. | [Production readiness](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview) |
+| Google | `drive.file` is a recommended non-sensitive scope covering files the app creates or opens. Unverified warnings apply to sensitive and restricted scopes. | [Drive auth](https://developers.google.com/drive/about-auth) |
+| Google | Endpoints: `accounts.google.com/o/oauth2/v2/auth`, `oauth2.googleapis.com/token`, `oauth2.googleapis.com/revoke`. Desktop clients use a loopback redirect plus PKCE. **verify** | Google OAuth for installed apps |
+| Google | Drive v3: multipart upload is for files up to 5 MB; use resumable above that. A 10-minute MP3 at 128 kbps is 9.6 MB. **verify** | Drive upload guide |
+| Meta | Template-only outside the 24-hour window, + country code in `to`, per-message billing: see the WhatsApp section. | [Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) |
+
+## Core CLI contract
+
+The `scriptcast` binary is the only thing that touches the network or the keychain; both GUIs call it. With `--json`, stdout carries one JSON object per line and nothing else, and human logs go to stderr.
+
+| Command | Purpose |
+|---|---|
+| `scriptcast run [--voice V] [--model M] [--whatsapp N,…] [--email A,…] [--dry-run] [--no-open] [--json] FILE…` | Run the pipeline on one or more scripts |
+| `scriptcast parse FILE --json` | Title, header values, characters, request count, warnings (GUI preview) |
+| `scriptcast voices --json` · `models --json` · `quota --json` | Fill the pickers and the credits line |
+| `scriptcast auth google [--client-json PATH] [--json]` · `auth google --logout` | Connect or disconnect Drive |
+| `scriptcast status --json` | What is connected, secrets backend, version |
+| `scriptcast secret set NAME` (value on stdin) · `secret delete NAME` | The only way GUIs write secrets |
+| `scriptcast config show --json` · `config set key=value …` | Non-secret settings |
+| `scriptcast test whatsapp NUMBER` · `test email ADDRESS` | Send a test message |
+| `scriptcast version` | Version and commit |
+
+Exit codes: `0` all scripts succeeded, `1` at least one failed, `2` usage or config error. SIGTERM cancels cleanly within 2 seconds (the GUI Cancel button).
+
+Events, one per line:
+
+```json
+{"type":"step","job":0,"step":"tts","state":"running","message":"Request 2 of 4","progress":0.5}
+{"type":"warning","message":"No Secret Service found; secrets are in a 0600 file"}
+{"type":"auth_url","url":"https://accounts.google.com/o/oauth2/v2/auth?..."}
+{"type":"error","job":0,"step":"drive","code":"google_reauth","message":"Google connection expired, reconnect in Settings"}
+{"type":"result","job":0,"data":{"title":"...","folder_url":"...","mp3_path":"...","characters":4213,"deliveries":[{"channel":"whatsapp","to":"+8801712345678","status":"sent","detail":"wamid..."}]}}
+{"type":"done","ok":true}
+```
+
+- `type`: `step`, `log`, `warning`, `auth_url`, `error`, `result`, `done`.
+- `step`: `parse`, `tts`, `drive`, `deliver`. `state`: `pending`, `running`, `done`, `failed`, `skipped`.
+- Error `code` values the GUIs map to buttons: `eleven_auth`, `eleven_quota`, `voice_not_found`, `google_not_connected`, `google_reauth`, `drive_error`, `phone_invalid`, `whatsapp_auth`, `whatsapp_template`, `smtp_auth`.
+- No event ever contains a secret. Redact tokens out of upstream error bodies.
+
+Config file: `~/Library/Application Support/Scriptcast/config.json` on macOS, `~/.config/scriptcast/config.json` on Arch. Mode 0600. Keys: `eleven_model`, `eleven_voice`, `eleven_output_format`, `google_client_id`, `drive_parent_folder`, `drive_full_access`, `share_mode`, `save_local_copy`, `whatsapp_mode`, `wa_phone_number_id`, `wa_template`, `wa_template_lang`, `wa_api_version`, `default_country_code`, `email_mode`, `smtp_host`, `smtp_port`, `smtp_user`, `smtp_from`, `message_template`.
+
+Secret names: `elevenlabs_api_key`, `google_client_secret`, `google_token`, `whatsapp_token`, `smtp_password`.
+
+## macOS app (SwiftUI)
+
+A native SwiftUI app that builds with the Xcode Command Line Tools alone, so neither CI nor source installs need full Xcode.
+
+### Build rules
+
+- Deployment target macOS 14, runs on Tahoe 26.x. Compile with `-swift-version 5` so Swift 6 strict-concurrency checks can't break the build.
+- No macros: `ObservableObject` with `@Published`, not `@Observable`. Keep the Swift layer thin; logic stays in the Go core.
+- No `.xcodeproj`. `scripts/build-macos.sh` runs `swiftc -parse-as-library -O -target <arch>-apple-macos14.0 Sources/*.swift` once per arch and merges with `lipo`, then does the same for the Go core.
+- Bundle: `Scriptcast.app/Contents/MacOS/Scriptcast` (GUI), `Contents/MacOS/scriptcast` (core), `Info.plist`, `Resources/AppIcon.icns`. Sign ad hoc with `codesign --force --deep -s -`.
+- Find the core with `Bundle.main.url(forAuxiliaryExecutable: "scriptcast")`.
+- Run it with `Process` + `Pipe`, read `fileHandleForReading.bytes.lines`, decode each line as an event. Write secrets to stdin, then close it.
+
+### Main window, top to bottom
+
+1. Scripts: drop zone plus "Open…" (multiple `.txt`). Each row shows title, characters, voice and recipients from the header.
+2. Voice picker filled from `voices --json`, with "From file" as the first item. Model picker.
+3. Recipients: WhatsApp and Email fields, prefilled from the header.
+4. Estimate line, for example "4,213 characters · 1 request · 82,000 credits left".
+5. Run and Cancel.
+6. Four step rows with SF Symbols (`circle`, spinner, `checkmark.circle.fill`, `xmark.octagon.fill`) and a detail line each.
+7. Result: folder link, Copy link, Open in browser, Show MP3 in Finder. A collapsible log underneath.
+
+Settings (⌘,) has four tabs. **Accounts:** ElevenLabs key, Google connect/disconnect, client JSON import. **WhatsApp:** mode, phone number ID, token, template, language, Send test. **Email:** mode and SMTP fields. **General:** message template, Drive parent folder, sharing mode, default country code, local copy.
+
+Error codes open the right fix: `google_reauth` shows "Reconnect Google", `eleven_auth` jumps to the Accounts tab.
+
+Gatekeeper: an ad-hoc signed app fetched with `curl` carries no quarantine flag, so it opens. The same zip downloaded in a browser gets blocked, so tell users to install with the one-liner. Developer ID signing and notarization ($99 a year) only matter if the app spreads beyond the agency.
+
+## Arch Linux app (Qt) and PKGBUILD
+
+The Linux GUI is Python plus PySide6 (Qt 6). Qt picks up the Breeze theme on KDE Plasma, so it looks native there, and it still works on GNOME. It has the same screens and Settings tabs as the macOS app.
+
+- One module, `linux/scriptcast_gui.py`. Call the core with `QProcess`, buffering `readyReadStandardOutput` into lines, so the UI never blocks.
+- Look for the core next to the GUI first, then on `PATH`.
+- Runtime packages: `pyside6`, `python`, `libsecret` (for `secret-tool`), `xdg-utils`. Build package: `go`.
+- Package layout: core at `/usr/bin/scriptcast`, GUI at `/usr/share/scriptcast/`, launcher `/usr/bin/scriptcast-gui`, `.desktop` file and SVG icon in the standard paths. The installer puts the same files under `~/.local`.
+- `packaging/arch/PKGBUILD` builds from a tagged source tarball. Follow the [Arch Go package guidelines](https://wiki.archlinux.org/title/Go_package_guidelines) for build flags, so the package is ready for the AUR later.
+- KDE: secrets need "Use KWallet for the Secret Service interface" switched on (Plasma 6 runs `ksecretd`). The installer and the app both probe for it and show that hint when it is missing.
+- Headless screenshot test in CI: `QT_QPA_PLATFORM=offscreen`, `widget.grab().save(...)` for the main window and each Settings tab.
+
+## One-line installer and CI releases
+
+One command installs on both platforms, typed in zsh or bash:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh | bash
+```
+
+### install.sh behaviour
+
+- Must run on macOS's built-in bash 3.2: no associative arrays, no `${var,,}`, no `mapfile`.
+- The whole script sits inside `main()`, called on the last line, so a cut-off download runs nothing.
+- Detect OS and arch with `uname -s` and `uname -m`.
+- Fast path: download the release asset from `https://github.com/<repo>/releases/latest/download/<asset>` plus `SHA256SUMS`. Verify with `shasum -a 256` (macOS) or `sha256sum` (Linux), and abort on mismatch.
+- **macOS:** unzip with `ditto -x -k`, move `Scriptcast.app` to `/Applications` (fall back to `~/Applications`), link the core to `~/.local/bin/scriptcast`, then open the app.
+- **Arch:** run `sudo pacman -S --needed --noconfirm pyside6 libsecret xdg-utils`. `--noconfirm` is required because stdin is the piped script, and a pacman prompt would swallow the rest of it. Install under `~/.local`, register the `.desktop` file, probe the Secret Service.
+- Fallback when no release exists yet, or `SCRIPTCAST_FROM_SOURCE=1`: fetch the source tarball from `codeload.github.com` and build locally. macOS needs the Command Line Tools (run `xcode-select --install`, then rerun) and Go; if Go is missing, download the official tarball to a temp dir and check its SHA-256. Arch gets `go` from pacman.
+- Settings: `SCRIPTCAST_REPO`, `SCRIPTCAST_REF`, `SCRIPTCAST_FROM_SOURCE`, and `--uninstall`.
+- On other Linux distros, warn and try the generic path.
+
+### CI: `.github/workflows/release.yml`
+
+Use only `actions/checkout`, `actions/setup-go` and the preinstalled `gh` CLI, to keep third-party actions out of the supply chain.
+
+- Every push and PR: `go vet`, `go test ./...`, Linux build, and a macOS runner build of the app. The macOS job is the only place Swift compiles, so it must run on every change.
+- Tag `v*`: core for darwin arm64 and amd64 merged with `lipo`; Swift built for both arches into a universal app; ad-hoc sign; zip with `ditto`. Linux amd64 and arm64 tarballs (core, GUI, `.desktop`, icon). Write `SHA256SUMS`, then `gh release create`.
+- Google client ID and secret come from repo secrets into `-ldflags` for release builds only.
+
+## Repo layout
+
+One Go module, `github.com/shtmthw/scriptcast`, with no third-party dependencies. OAuth, Drive, ElevenLabs, Graph and SMTP all use `net/http` and the standard library.
+
+```text
+scriptcast/
+  CLAUDE.md                   rules for Claude Code (see Build phases)
+  docs/PLAN.md                this plan
+  docs/SETUP.md               Google Cloud, ElevenLabs key, Meta WhatsApp setup for the agency
+  go.mod
+  cmd/scriptcast/             CLI entry and subcommands
+  internal/
+    buildinfo/                version, baked-in Google client (ldflags)
+    config/                   paths, load/save, defaults
+    secrets/                  keychain (macOS), secret-tool (Linux), file fallback, env override
+    events/                   JSON-lines and human output
+    script/                   header parser, recipients
+    eleven/                   voices, models, quota, chunker, TTS with stitching
+    mp3/                      tag and Xing stripping, joining
+    google/                   OAuth loopback + PKCE, token refresh, Drive REST
+    deliver/                  phone normalising, WhatsApp Cloud API, click-to-chat, SMTP
+    pipeline/                 runs the four steps, batch, cancel
+  macos/Sources/*.swift       SwiftUI app
+  macos/Info.plist
+  linux/scriptcast_gui.py     PySide6 app
+  linux/scriptcast.desktop
+  assets/icon.svg, AppIcon.icns
+  packaging/arch/PKGBUILD
+  scripts/build-macos.sh, build-linux.sh
+  install.sh
+  examples/Sample Episode.txt
+  .github/workflows/release.yml
+```
+
+## Build phases for Claude Code
+
+Run one phase per Claude Code session, in order. Each phase ends when its checks pass; Claude Code then stops and tells you to commit and open a new session. Phases 1 to 6 are the Go core and can all be tested on Arch; Mac checks need the CI macOS runner or an agency Mac.
+
+Put this in `CLAUDE.md` at the repo root:
+
+```markdown
+Read docs/PLAN.md and docs/PROGRESS.md before any work. Build exactly one phase per session; I start every session.
+- Go: standard library only. `go vet` and `go test ./...` must pass before you stop.
+- Secrets: stdin or keychain only. Never in argv, child-process env, logs, events or test fixtures.
+- Every external API gets an httptest mock; base URLs are overridable by env var for tests.
+- Swift: Swift 5 mode, no macros, macOS 14 target, must build with Command Line Tools only.
+- Ask before adding a dependency or changing the CLI contract or event schema.
+
+## End of every phase: stop and hand off (mandatory)
+When the phase's "Done when" checks pass, or you are blocked and cannot make them pass:
+1. Stop working. Never start the next phase in this session, even if context remains. If I ask you to, repeat the handoff line below instead.
+2. Append one entry to docs/PROGRESS.md (create it if missing): date, phase, done or blocked, files changed, tests run with results, assumptions, PLAN.md edits.
+3. Reply with a handoff: what changed, test results, the checks I must run myself (live accounts, Mac, KWallet), anything blocked.
+4. End the reply with exactly one of these lines, numbers filled in:
+   >>> Phase N complete. Commit, then start a NEW Claude Code session and paste the Phase N+1 prompt.
+   >>> Phase N blocked: <reason>. Fix this, then start a NEW session to retry Phase N.
+
+If the phase is too big to finish cleanly in one session, stop at a point where tests pass, record progress in docs/PROGRESS.md, and end with:
+   >>> Phase N paused. Commit, then start a NEW session and paste the Phase N prompt to resume.
+```
+
+**Prompt for every phase:** Read docs/PLAN.md, CLAUDE.md and docs/PROGRESS.md. Implement Phase N only. Write the tests named in "Done when" first, make them pass, then stop and hand off as CLAUDE.md says.
+
+- **Phase 0: repo.** Create `shtmthw/scriptcast`, export this doc as Markdown to `docs/PLAN.md`, add `CLAUDE.md`.
+- **Phase 1: core skeleton.** Config, secrets (with fake backends for tests), events, CLI parsing, plus the `version`, `status`, `config` and `secret` commands.
+  *Done when:* tests pass; `secret set` through stdin round-trips in the macOS Keychain and in KWallet on Arch; `ps` never shows a secret.
+- **Phase 2: parser, chunker, MP3 joiner.**
+  *Done when:* table tests cover header, no header, `---` inside the body, BOM, CRLF, Hindi danda splits; two ffmpeg-made MP3s join into one whose ffprobe duration equals the sum within 0.1 s.
+- **Phase 3: ElevenLabs client.** Voices, models, quota, chunked TTS with stitching and retries. Confirm the verify rows for ElevenLabs.
+  *Done when:* the mock checks that `previous_request_ids` holds at most 3 IDs, newest last, and none on `eleven_v3`; a live two-paragraph Hindi script produces one playable MP3.
+- **Phase 4: Google OAuth and Drive.** Loopback PKCE, refresh, revoke, folder find/create, resumable upload, revision update, permissions. Confirm the Google verify rows.
+  *Done when:* mock tests pass; two live runs with the same title leave one folder with two files and a second revision each; a revoked token produces `google_reauth`.
+- **Phase 5: delivery.** Phone normalising, click-to-chat, Cloud API template, Drive invite email, SMTP.
+  *Done when:* unit tests cover `+880…`, `00880…`, `017…` with and without a default country code; Meta's test number delivers the template to your phone.
+- **Phase 6: pipeline.** `run`, `parse`, JSON events, batches, cancel.
+  *Done when:* an end-to-end test against all mocks passes; SIGTERM during TTS exits within 2 s with an error event.
+- **Phase 7: macOS app.** SwiftUI app and `build-macos.sh`.
+  *Done when:* the CI macOS job builds it; on a Mac, a full run works from the GUI and Settings connects Google.
+- **Phase 8: Arch app.** PySide6 GUI, `build-linux.sh`, `PKGBUILD`.
+  *Done when:* `makepkg -si` installs it; it looks right under Breeze; KWallet holds the secrets; offscreen screenshots are saved in CI.
+- **Phase 9: installer, releases, docs.** `install.sh`, `release.yml`, README and `docs/SETUP.md`.
+  *Done when:* tag `v0.1.0` produces a release with four assets plus `SHA256SUMS`; the one-liner installs on a fresh macOS user account and on Arch.
+- **Phase 10: hardening.** Fuzz the parser, walk the security checklist, and do a real agency run with a 10-minute Hindi script.
+
+## Security checklist
+
+Walk this list in Phase 10, and again before every release.
+
+- [ ] Secrets move only through stdin or the keychain. They never appear in argv, child-process env, logs, events or crash output, and tokens are redacted from upstream error text.
+- [ ] OAuth uses PKCE S256, a random `state` compared in constant time, a listener bound to `127.0.0.1` only, a single use, and a 5-minute timeout.
+- [ ] `drive.file` is the default scope; full Drive access only behind an explicit toggle.
+- [ ] Sharing grants the least access: viewer per email; link sharing only when a WhatsApp recipient needs it. The GUI shows which sharing was applied.
+- [ ] Release downloads are checked against `SHA256SUMS`; the installer lives in `main()`; nothing pipes into `sudo bash`; `sudo` is used only for pacman.
+- [ ] The Google client secret is injected at build time from CI secrets and never committed, even though Google treats desktop-app secrets as non-confidential.
+- [ ] Config and fallback secrets file are 0600 in 0700 directories; the plaintext fallback shows a warning.
+- [ ] Every HTTP client has timeouts, uses TLS, and never sets `InsecureSkipVerify`.
+- [ ] Scripts over 1 MB are refused. Titles are sanitised for local file names (`/`, NUL); Drive names keep the raw title.
+- [ ] Least-privilege credentials: an ElevenLabs key limited to TTS, voices and user read; a WhatsApp token from a system user with messaging permission only.
+
+## Risks and open decisions
+
+The biggest schedule risk is outside the code: Google app publishing and Meta business setup can each take days. Start both on day one.
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| Google Cloud app stays in Testing | Drive disconnects every 7 days | Fill in branding and publish early; until then, a clear "Reconnect Google" prompt |
+| Meta business setup, number or template approval is slow | No automatic WhatsApp | Click-to-chat is the default and needs nothing |
+| App is unsigned | A browser-downloaded zip is blocked by Gatekeeper | Install only through the one-liner; Developer ID later if needed |
+| Swift only compiles on macOS | Swift bugs surface late | CI macOS job on every push; keep Swift thin |
+| Reruns of the same script | Credits spent twice | Open decision: cache by hash of text, voice and model, and reuse the local MP3 |
+| ElevenLabs or Meta API changes | Calls break | Base URLs and API version in config; verify rows checked in their phase |
+
+### Open decisions for you
+
+- Final app name ("Scriptcast" is a placeholder).
+- Whose Google Cloud and Meta accounts: yours or the agency's. Agency-owned keeps working if you move on, and it is their data.
+- Default country code: set `880` out of the box, or leave it empty and require it in Settings.
+- Should files go to a Shared Drive the whole team sees? `drive.file` works there with `supportsAllDrives=true`. **verify**
+- Rerun cache: build it in v1 or later.
+
+## Sources
+
+- [ElevenLabs: models](https://elevenlabs.io/docs/models)
+- [ElevenLabs: Create speech (TTS reference)](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
+- [ElevenLabs: Stitching multiple requests](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/request-stitching)
+- [Google: OAuth production readiness](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview)
+- [Google: Drive API scopes](https://developers.google.com/drive/about-auth)
+- [Meta: Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages)
+- [Meta: WhatsApp pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing)
+- [Arch wiki: KDE Wallet](https://wiki.archlinux.org/title/KDE_Wallet)
