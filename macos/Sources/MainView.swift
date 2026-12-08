@@ -28,6 +28,7 @@ struct MainView: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.10)))
                 }
                 scriptsSection
+                clientSection
                 choicesSection
                 recipientsSection
                 runSection
@@ -89,6 +90,36 @@ struct MainView: View {
         } isTargeted: { dropTargeted = $0 }
     }
 
+    // Client: every script in the run is filed under this client's folder.
+    private var clientSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Client").font(.headline)
+            HStack(spacing: 6) {
+                TextField("Client", text: $state.client, prompt: Text("Client name, e.g. Acme Media"))
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+                Menu {
+                    ForEach(state.clientSuggestions) { c in
+                        Button(c.name) { state.client = c.name }
+                    }
+                } label: {
+                    Label("Client folders", systemImage: "chevron.down")
+                        .labelStyle(.iconOnly)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.borderless)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(state.clientSuggestions.isEmpty)
+                .help("Client folders already in Drive")
+            }
+            if let caption = state.clientCaption {
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .disabled(state.running)
+    }
+
     // 2. Voice and model pickers.
     private var choicesSection: some View {
         HStack(spacing: 16) {
@@ -138,13 +169,22 @@ struct MainView: View {
                     .keyboardShortcut(.cancelAction)
             } else {
                 Button("Check") { state.run(dryRun: true) }
-                    .disabled(state.scripts.isEmpty)
-                    .help("Check the scripts, voice and connections without spending credits")
+                    .disabled(state.scripts.isEmpty || state.normalizedClient == nil)
+                    .help(checkHelp)
                 Button("Run") { state.run() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(state.scripts.isEmpty)
+                    .disabled(state.scripts.isEmpty || state.normalizedClient == nil)
+                    .help(runHelp)
             }
         }
+    }
+
+    private var checkHelp: String {
+        state.normalizedClient == nil ? "Type the client name" : "Check the scripts, voice and connections without spending credits"
+    }
+
+    private var runHelp: String {
+        state.normalizedClient == nil ? "Type the client name" : "Make the voiceovers, file them in Drive and send the links"
     }
 
     // 6. Four step rows.
@@ -313,7 +353,7 @@ struct ResultView: View {
             HStack {
                 Image(systemName: result.ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(result.ok ? Color.green : Color.orange)
-                Text(result.title).font(.headline)
+                Text(heading).font(.headline)
                 if result.dryRun == true { Text("check only").font(.caption).foregroundStyle(.secondary) }
             }
             if let url = result.folderUrl {
@@ -339,6 +379,12 @@ struct ResultView: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    /// "<client> / <title>", the folder the link opens.
+    private var heading: String {
+        if let c = result.client, !c.isEmpty { return "\(c) / \(result.title)" }
+        return result.title
     }
 
     private func describe(_ g: Grant) -> String {

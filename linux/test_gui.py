@@ -6,6 +6,7 @@
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -34,7 +35,7 @@ FAKE_CORE = textwrap.dedent(r'''
     if cmd == "status":
         out({"type": "result", "data": {"version": "v0", "commit": "x", "config_path": "/c", "secrets_backend": "file",
              "secrets_warning": "No Secret Service found; secrets are in a 0600 file", "secrets_detail": "Turn on KWallet",
-             "secrets": [{"name": "elevenlabs_api_key", "set": True}], "connected": {"elevenlabs": True, "google": False,
+             "secrets": [{"name": "elevenlabs_api_key", "set": True}], "connected": {"elevenlabs": True, "google": bool(os.environ.get("FAKE_CORE_GOOGLE")),
              "whatsapp_cloud_api": False, "smtp": False}, "google_client": "built_in", "whatsapp_mode": "click_to_chat",
              "email_mode": "drive_invite"}})
     elif cmd == "config":
@@ -46,6 +47,23 @@ FAKE_CORE = textwrap.dedent(r'''
         out({"type": "result", "data": {"models": [{"model_id": "eleven_v3", "name": "Eleven v3"}]}})
     elif cmd == "quota":
         out({"type": "result", "data": {"available": True, "characters_left": 5000}})
+    elif cmd == "clients":
+        if os.environ.get("FAKE_CORE_CLIENTS_FAIL"):
+            out({"type": "error", "code": "google_reauth", "message": "Google connection expired, reconnect in Settings"})
+            out({"type": "done", "ok": False})
+            sys.exit(1)
+        # Sorted ignoring case, the older of two same-named folders first.
+        out({"type": "result", "data": {"clients": [
+            {"name": "Acme Media", "id": "C1", "url": "https://drive.google.com/drive/folders/C1"},
+            {"name": "acme media", "id": "C2", "url": "https://drive.google.com/drive/folders/C2"},
+            {"name": "Globex", "id": "C3", "url": "https://drive.google.com/drive/folders/C3"}]}})
+        out({"type": "done", "ok": True})
+    elif cmd == "auth":
+        if "--logout" in args:
+            out({"type": "result", "data": {"connected": False, "was_connected": True, "revoked": True}})
+        else:
+            out({"type": "result", "data": {"connected": True, "email": "editor@example.com", "name": "Editor"}})
+        out({"type": "done", "ok": True})
     elif cmd == "parse":
         files = [a for a in args[1:] if a not in ("--json", "--")]
         for i, p in enumerate(files):
@@ -72,7 +90,8 @@ FAKE_CORE = textwrap.dedent(r'''
         out({"type": "step", "job": 0, "step": "drive", "state": "done", "message": "https://drive.google.com/drive/folders/F1"})
         out({"type": "step", "job": 0, "step": "deliver", "state": "failed"})
         out({"type": "error", "job": 0, "step": "deliver", "code": "google_reauth", "message": "Google connection expired, reconnect in Settings"})
-        out({"type": "result", "job": 0, "data": {"file": "x", "title": "Ep", "ok": False, "model": "m", "characters": 1, "requests": 1,
+        out({"type": "result", "job": 0, "data": {"file": "x", "title": "Ep", "client": "Acme Media", "client_folder_id": "C1",
+             "ok": False, "model": "m", "characters": 1, "requests": 1,
              "folder_url": "https://drive.google.com/drive/folders/F1", "mp3_path": "/tmp/x.mp3",
              "sharing": [{"type": "anyone", "role": "reader"}],
              "deliveries": [{"channel": "email", "to": "a@example.com", "status": "failed", "detail": "Google connection expired"}]}})
@@ -109,11 +128,18 @@ class GUITest(unittest.TestCase):
         self.log = os.path.join(self.dir, "calls.jsonl")
         os.environ["SCRIPTCAST_CORE"] = core
         os.environ["FAKE_CORE_LOG"] = self.log
-        os.environ.pop("FAKE_CORE_SLOW", None)
+        for k in ("FAKE_CORE_SLOW", "FAKE_CORE_GOOGLE", "FAKE_CORE_CLIENTS_FAIL"):
+            os.environ.pop(k, None)
         os.environ["XDG_STATE_HOME"] = os.path.join(self.dir, "state")
         self.win = gui.MainWindow()
 
     def tearDown(self):
+        # A failed test can leave a run going; closing would then ask "Cancel
+        # it and quit?" in a modal box and hang the suite.
+        if self.win.run_core:
+            self.win.cancel()
+            wait_until(lambda: self.win.run_core is None, timeout=5)
+            self.win.run_core = None
         self.win.close()
         self.win.deleteLater()
 
@@ -177,9 +203,12 @@ class GUITest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
         args = self.win.run_args(dry=False)
         self.assertEqual(args, ["run", "--json", "--", a])
-        self.win.client = "Acme Media"
+        self.win.client.setEditText("Acme Media")
         args = self.win.run_args(dry=False)
         self.assertEqual(args, ["run", "--json", "--client=Acme Media", "--", a])
+        # The name goes to the core normalised, as the core would make it.
+        self.win.client.setEditText("  Acme \t  Media ")
+        self.assertEqual(self.win.run_args(dry=False), ["run", "--json", "--client=Acme Media", "--", a])
         self.win.whatsapp.setText("+447700900123")
         self.win.email.setText("")
         self.win.voice.addItem("Aria", "v2")
@@ -191,11 +220,13 @@ class GUITest(unittest.TestCase):
         a = self.script("one.txt")
         self.win.add_files([a])
         self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
+        self.win.client.setEditText("Acme Media")
         self.win.run()
         self.assertTrue(self.win.cancel_btn.isVisibleTo(self.win))
         self.assertTrue(wait_until(lambda: self.win.run_core is None))
         self.assertIn("120 characters", self.win.steps["parse"].detail.text())
         self.assertEqual(self.win.results_lay.count(), 1)
+        self.assertEqual(self.win.results_lay.itemAt(0).widget().title(), "Acme Media / Ep")
         self.assertEqual(self.win.errors_lay.count(), 1)
         err = self.win.errors_lay.itemAt(0).widget()
         buttons = [b.text() for b in err.findChildren(QPushButton)]
@@ -207,6 +238,7 @@ class GUITest(unittest.TestCase):
         a = self.script("one.txt")
         self.win.add_files([a])
         self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
+        self.win.client.setEditText("Acme Media")
         self.win.run()
         self.assertTrue(wait_until(lambda: "Request 1 of 1" in self.win.steps["tts"].detail.text()))
         start = time.time()
@@ -240,6 +272,150 @@ class GUITest(unittest.TestCase):
         call = [c for c in self.calls() if c["args"][:2] == ["config", "set"]][0]
         self.assertEqual(call["args"], ["config", "set", "default_country_code=880", "share_mode=private"])
 
+    # Client field (Phase 12) -------------------------------------------------
+
+    def test_clients_fill_the_combo_box(self):
+        self.win.client.setEditText("Initech")
+        self.win.refresh_clients()
+        self.assertTrue(wait_until(lambda: not self.win.clients_busy))
+        self.assertTrue(self.win.clients_loaded)
+        items = [self.win.client.itemText(i) for i in range(self.win.client.count())]
+        # Two folders that differ only in case are one client: the older is kept.
+        self.assertEqual(items, ["Acme Media", "Globex"])
+        self.assertEqual(self.win.client.itemData(0), "C1")
+        # Filling the list keeps what was typed and picks nothing for the user.
+        self.assertEqual(self.win.client.currentText(), "Initech")
+        self.win.client.setCurrentIndex(1)
+        self.assertEqual(self.win.client.currentText(), "Globex")
+        self.assertEqual(self.win.client_hint.text(), "Existing client folder.")
+        call = [c for c in self.calls() if c["args"][0] == "clients"][0]
+        self.assertEqual(call["args"], ["clients", "--json"])
+
+    def test_client_caption(self):
+        hint = self.win.client_hint
+        self.assertEqual(hint.text(), "The link goes to Drive folder <client> / <title>.")
+        self.assertTrue(hint.isVisibleTo(self.win))
+        # The list is not loaded: nothing about whether the folder exists.
+        self.win.client.setEditText("Acme Media")
+        self.assertEqual(hint.text(), "")
+        self.assertFalse(hint.isVisibleTo(self.win))
+        self.win.refresh_clients()
+        self.assertTrue(wait_until(lambda: not self.win.clients_busy))
+        self.assertEqual(hint.text(), "Existing client folder.")
+        self.win.client.setEditText("  acme   MEDIA ")
+        self.assertEqual(hint.text(), 'Uses the existing folder "Acme Media".')
+        self.win.client.setEditText("Initech")
+        self.assertEqual(hint.text(), "New client: this folder is created on the first run.")
+        self.win.client.setEditText("a" * 101)
+        self.assertEqual(hint.text(), "The client name is 101 characters long; the limit is 100")
+        self.win.client.setEditText(" \t ")
+        self.assertEqual(hint.text(), "The link goes to Drive folder <client> / <title>.")
+        # The listing fails: no word on existence, a log line, no error box.
+        os.environ["FAKE_CORE_CLIENTS_FAIL"] = "1"
+        self.win.client.setEditText("Initech")
+        self.win.refresh_clients()
+        self.assertTrue(wait_until(lambda: not self.win.clients_busy))
+        self.assertFalse(self.win.clients_loaded)
+        self.assertEqual(self.win.client.count(), 0)
+        self.assertEqual(self.win.client.currentText(), "Initech")
+        self.assertEqual(hint.text(), "")
+        self.assertIn("Could not load the client folders: Google connection expired", self.win.log.toPlainText())
+        self.assertEqual(self.win.errors_lay.count(), 0)
+
+    def test_run_and_check_need_a_client(self):
+        a = self.script("one.txt")
+        self.win.add_files([a])
+        self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
+        for text in ("", "   ", " \t  "):
+            self.win.client.setEditText(text)
+            self.assertFalse(self.win.run_btn.isEnabled(), repr(text))
+            self.assertFalse(self.win.check_btn.isEnabled(), repr(text))
+            self.assertEqual(self.win.run_btn.toolTip(), "Type the client name")
+            self.assertEqual(self.win.check_btn.toolTip(), "Type the client name")
+        # A name the core would refuse cannot run either.
+        self.win.client.setEditText("a" * 101)
+        self.assertFalse(self.win.run_btn.isEnabled())
+        self.win.run()
+        self.win.run(dry=True)
+        self.assertIsNone(self.win.run_core)
+        self.assertFalse(any(c["args"][0] == "run" for c in self.calls()))
+        self.win.client.setEditText(" Acme Media ")
+        self.assertTrue(self.win.run_btn.isEnabled())
+        self.assertTrue(self.win.check_btn.isEnabled())
+        self.assertNotEqual(self.win.run_btn.toolTip(), "Type the client name")
+        # No scripts: still disabled, whatever the client.
+        self.win.clear_scripts()
+        self.assertFalse(self.win.run_btn.isEnabled())
+        self.win.add_files([a])
+        self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
+        # The field is disabled while running.
+        os.environ["FAKE_CORE_SLOW"] = "1"
+        self.win.run()
+        self.assertFalse(self.win.client.isEnabled())
+        self.assertTrue(wait_until(lambda: "Request 1 of 1" in self.win.steps["tts"].detail.text()))
+        self.win.cancel()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=5))
+        self.assertTrue(self.win.client.isEnabled())
+        run = [c for c in self.calls() if c["args"][0] == "run"][0]
+        self.assertEqual(run["args"][-3:], ["--client=Acme Media", "--", a])
+
+    def test_clients_refresh_points(self):
+        def listings():
+            return sum(1 for c in self.calls() if c["args"][0] == "clients")
+
+        # Launch without Google: no listing.
+        self.win.refresh(with_clients=True)
+        self.assertTrue(wait_until(lambda: self.win.status is not None))
+        self.assertEqual(self.win.clients_requests, 0)
+        # Launch with Google: one listing.
+        os.environ["FAKE_CORE_GOOGLE"] = "1"
+        self.win.status = None
+        self.win.refresh(with_clients=True)
+        self.assertTrue(wait_until(lambda: self.win.clients_loaded and not self.win.clients_busy))
+        self.assertEqual(self.win.clients_requests, 1)
+        # A plain refresh (after saving a setting) does not list again.
+        self.win.status = None
+        self.win.refresh()
+        self.assertTrue(wait_until(lambda: self.win.status is not None))
+        self.assertEqual(self.win.clients_requests, 1)
+        # A dry run does not list; a real run does.
+        a = self.script("one.txt")
+        self.win.add_files([a])
+        self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
+        self.win.client.setEditText("Acme Media")
+        self.win.run(dry=True)
+        self.assertTrue(wait_until(lambda: self.win.run_core is None))
+        self.assertEqual(self.win.clients_requests, 1)
+        self.win.run()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None))
+        self.assertEqual(self.win.clients_requests, 2)
+        self.assertTrue(wait_until(lambda: not self.win.clients_busy and listings() == 2))
+        # Connecting Google lists; disconnecting empties the list.
+        self.win.open_settings(0)
+        self.win.settings.connect_google()
+        self.assertTrue(wait_until(lambda: self.win.clients_requests == 3 and not self.win.clients_busy))
+        self.assertTrue(self.win.clients_loaded)
+        self.assertTrue(wait_until(lambda: self.win.settings.busy_core is None))
+        self.win.settings.disconnect_google()
+        self.assertTrue(wait_until(lambda: self.win.settings.busy_core is None))
+        self.assertFalse(self.win.clients_loaded)
+        self.assertEqual(self.win.client.count(), 0)
+        self.assertEqual(self.win.client.currentText(), "Acme Media")
+
+    def test_client_is_not_saved_across_launches(self):
+        self.win.client.setEditText("Acme Media")
+        self.win.close()
+        again = gui.MainWindow()
+        try:
+            self.assertEqual(again.client.currentText(), "")
+        finally:
+            again.close()
+            again.deleteLater()
+        state = gui.gui_state_path()
+        if os.path.exists(state):
+            with open(state, encoding="utf-8") as f:
+                self.assertNotIn("Acme", f.read())
+
     def test_screenshots(self):
         out = os.path.join(self.dir, "shots")
         gui.screenshots(out)
@@ -248,6 +424,113 @@ class GUITest(unittest.TestCase):
                                  "settings-email.png", "settings-general.png", "settings-whatsapp.png"])
         for n in names:
             self.assertGreater(os.path.getsize(os.path.join(out, n)), 5000)
+
+
+HUNDRED = "\u0995" * 99 + "x"  # 100 code points, 298 bytes in UTF-8
+
+# (input, normalised name or "", part of the refusal or ""), as
+# TestNormalizeClientName in internal/google/clients_test.go. An empty name is
+# ("", "", ""): the field explains itself instead of showing an error.
+CLIENT_NAME_CASES = [
+    ("Acme Media", "Acme Media", ""),
+    ("   Acme    Media  ", "Acme Media", ""),
+    ("\tAcme\t\tMedia\t", "Acme Media", ""),
+    ("Acme \t Media", "Acme Media", ""),
+    ("Acme\u00a0\u3000Media", "Acme Media", ""),
+    ("Acme\u1680\u2000\u200a\u202f\u205fMedia", "Acme Media", ""),
+    ("aCME mEDIA", "aCME mEDIA", ""),
+    (" \u098f\u0995\u09ae\u09bf  \u09ae\u09bf\u09a1\u09bf\u09af\u09bc\u09be ", "\u098f\u0995\u09ae\u09bf \u09ae\u09bf\u09a1\u09bf\u09af\u09bc\u09be", ""),
+    ("Acme / Media's \"Shorts\"", "Acme / Media's \"Shorts\"", ""),
+    ("Acme\u200bMedia", "Acme\u200bMedia", ""),  # a format character is not white space
+    ("", "", ""),
+    ("   ", "", ""),
+    ("\t\t", "", ""),
+    ("Acme\nMedia", "", "control character (U+000A)"),
+    ("Acme Media\r", "", "control character (U+000D)"),
+    ("Acme\x00Media", "", "control character (U+0000)"),
+    ("Acme\x07", "", "control character"),
+    ("\x1b[31mAcme", "", "control character"),
+    ("Acme\x7f", "", "control character (U+007F)"),
+    ("Acme\u0085Media", "", "control character (U+0085)"),
+    ("Acme Media\u0085", "", "control character (U+0085)"),
+    ("\n", "", "control character"),
+    ("Acme\u2028Media", "", "control character (U+2028)"),
+    ("Acme\u2029Media", "", "control character (U+2029)"),
+    ("Acme\u009bMedia", "", "control character (U+009B)"),
+    ("Acme\udcffMedia", "", "UTF-8"),
+    (HUNDRED, HUNDRED, ""),
+    ("  " + "a" * 50 + "    " + "b" * 49 + "  ", "a" * 50 + " " + "b" * 49, ""),
+    (HUNDRED + "y", "", "101 characters long; the limit is 100"),
+    ("a" * 101, "", "101 characters long; the limit is 100"),
+]
+
+# Names the real-core test runs through both the GUI's rules and the core.
+CLIENT_NAMES_FOR_THE_CORE = [
+    "Acme Media", "  acme \t  Media ", "Acme\u00a0\u3000Media", " \u098f\u0995\u09ae\u09bf  \u09ae\u09bf ",
+    "Acme\u200bMedia", "\t", "Acme\nMedia", "Acme\u0085Media", "Acme\u2028Media", "Acme\u009bMedia",
+    HUNDRED, HUNDRED + "y", "  " + "a" * 50 + "    " + "b" * 49 + "  ",
+]
+
+
+class ClientNameTest(unittest.TestCase):
+    """The Client field's rules, which must match the core's
+    (google.NormalizeClientName and SameClient)."""
+
+    def test_check_client_name(self):
+        for text, want, bad in CLIENT_NAME_CASES:
+            name, problem = gui.check_client_name(text)
+            self.assertEqual(name, want, repr(text))
+            if bad:
+                self.assertIn(bad, problem, repr(text))
+            else:
+                self.assertEqual(problem, "", repr(text))
+
+    def test_messages_match_the_core(self):
+        self.assertEqual(gui.check_client_name("Acme\u0085")[1],
+                         "The client name contains a line break or another control character (U+0085); type the name on one line")
+        self.assertEqual(gui.check_client_name("a" * 101)[1], "The client name is 101 characters long; the limit is 100")
+        self.assertEqual(gui.check_client_name("Acme\udcff")[1], "The client name is not valid UTF-8 text; type it again")
+
+    def test_same_client(self):
+        for a, b, want in [
+            ("Acme Media", "Acme Media", True),
+            ("Acme Media", "acme media", True),
+            ("Acme Media", "  ACME   media ", True),
+            ("Acme Media", "Acme\tMedia", True),
+            ("Acme Media", "AcmeMedia", False),
+            ("Acme Media", "Acme Medias", False),
+            ("Stra\u00dfe", "STRASSE", False),  # simple case folding only, as Go's strings.EqualFold
+            ("Stra\u00dfe", "STRA\u1e9eE", True),
+            ("\u03a9mega", "\u03c9MEGA", True),
+            ("\u03c3\u03c2", "\u03a3\u03a3", True),
+            ("\u212a", "k", True),  # Kelvin sign
+            ("\u017f", "S", True),  # long s
+            ("\u0131", "i", False),  # dotless i is not in Go's orbit of i
+            ("\u0130", "i", False),
+            ("\u00e9", "e\u0301", False),  # no Unicode normalisation (NFC), as the core
+        ]:
+            self.assertEqual(gui.same_client(a, b), want, (a, b))
+
+    def test_caption(self):
+        clients = [{"name": "Acme Media"}, {"name": "acme media"}, {"name": "Globex"}]
+        layout = "The link goes to Drive folder <client> / <title>."
+        for text, listed, want in [
+            ("", clients, layout),
+            ("  ", None, layout),
+            ("Acme Media", None, ""),
+            ("Acme Media", clients, "Existing client folder."),
+            ("Acme  Media ", clients, "Existing client folder."),
+            ("ACME MEDIA", clients, 'Uses the existing folder "Acme Media".'),
+            ("globex", clients, 'Uses the existing folder "Globex".'),
+            ("Initech", clients, "New client: this folder is created on the first run."),
+            ("Initech", [], "New client: this folder is created on the first run."),
+            ("Acme\nMedia", clients, "The client name contains a line break or another control character (U+000A); type the name on one line"),
+        ]:
+            self.assertEqual(gui.client_caption(text, listed), want, (text, listed))
+
+    def test_suggestions_merge_same_named_folders(self):
+        clients = [{"name": "Acme Media", "id": "C1"}, {"name": "ACME  media", "id": "C2"}, {"name": "Globex", "id": "C3"}]
+        self.assertEqual([c["id"] for c in gui.client_suggestions(clients)], ["C1", "C3"])
 
 
 class RealCoreTest(unittest.TestCase):
@@ -287,13 +570,33 @@ class RealCoreTest(unittest.TestCase):
         self.assertEqual(p["whatsapp"], ["+12025550143"])
         self.assertGreater(p["characters"], 100)
         self.assertIn("characters", self.win.estimate.text())
-        self.win.client = "Self Test"
+        self.win.client.setEditText("Self Test")
+        self.assertTrue(self.win.check_btn.isEnabled())
         self.win.run(dry=True)
         self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=30))
         self.assertEqual(self.win.results_lay.count(), 1)
+        self.assertEqual(self.win.results_lay.itemAt(0).widget().title(), "Self Test / Agentic AI Ep 3 - Tool Calling")
         self.assertIn("dry run", self.win.steps["tts"].detail.text())
         self.win.open_settings(3)
         self.assertTrue(wait_until(lambda: self.win.settings.message.toPlainText() != ""))
+
+    def test_client_rules_match_the_core(self):
+        sample = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "Sample Episode.txt")
+        for name in CLIENT_NAMES_FOR_THE_CORE:
+            p = subprocess.run([os.environ["SCRIPTCAST_CORE"], "run", "--json", "--dry-run", "--client=" + name, "--", sample],
+                               capture_output=True, timeout=30)
+            evs = [json.loads(line) for line in p.stdout.decode("utf-8").splitlines() if line.strip()]
+            refused = p.returncode == 2 and any(e.get("type") == "error" and e.get("code") == "client_invalid" for e in evs)
+            results = [e["data"] for e in evs if e.get("type") == "result"]
+            core = None if refused else (results[0]["client"] if results else "exit %d" % p.returncode)
+            self.assertEqual(gui.check_client_name(name)[0] or None, core, repr(name))
+
+    def test_clients_without_google(self):
+        self.win.refresh_clients()
+        self.assertTrue(wait_until(lambda: not self.win.clients_busy, timeout=30))
+        self.assertFalse(self.win.clients_loaded)
+        self.assertIn("Could not load the client folders", self.win.log.toPlainText())
+        self.assertEqual(self.win.errors_lay.count(), 0)
 
 
 if __name__ == "__main__":

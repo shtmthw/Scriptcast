@@ -13,11 +13,12 @@ import json
 import os
 import shutil
 import sys
+import unicodedata
 
 from PySide6.QtCore import QObject, QProcess, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QApplication, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTabWidget,
@@ -40,6 +41,95 @@ FIXES = {
     "smtp_auth": ("Open Email settings", 2),
     "phone_invalid": ("Open General settings", 3),
 }
+
+
+# Client names ---------------------------------------------------------------
+#
+# The Client field follows the core's rules exactly (google.NormalizeClientName
+# and SameClient in internal/google/clients.go); keep the two in step. The
+# Swift copy is ClientName in macos/Sources/AppState.swift.
+
+CLIENT_NAME_MAX = 100
+# Go's unicode.IsSpace: tab to CR, space, U+0085, U+00A0 and the rest of
+# Unicode White_Space.
+CLIENT_SPACES = "\t\n\v\f\r \x85\xa0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B)) + "\u2028\u2029\u202f\u205f\u3000"
+_TO_SPACE = {ord(c): " " for c in CLIENT_SPACES}
+CLIENT_LAYOUT_HINT = "The link goes to Drive folder <client> / <title>."
+
+
+def _collapse_spaces(text):
+    return " ".join(w for w in text.translate(_TO_SPACE).split(" ") if w)
+
+
+def check_client_name(text):
+    """(name, problem) for the Client field. A name the core accepts gives the
+    normalised name (white space runs collapsed to one space, trimmed) and "".
+    A refused one gives "" and the core's reason. An empty one gives ("", "")."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return "", "The client name is not valid UTF-8 text; type it again"
+    for c in text:
+        if c != "\t" and (unicodedata.category(c) == "Cc" or c in "\u2028\u2029"):
+            return "", ("The client name contains a line break or another control character (U+%04X); "
+                        "type the name on one line" % ord(c))
+    name = _collapse_spaces(text)
+    if len(name) > CLIENT_NAME_MAX:
+        return "", "The client name is %d characters long; the limit is %d" % (len(name), CLIENT_NAME_MAX)
+    return name, ""
+
+
+def _fold(c):
+    """One character in Go's simple case folding (strings.EqualFold): no
+    one-to-many mappings, so ß stays apart from SS, and dotless ı from i."""
+    if c == "\u0131":
+        return c
+    up = c.upper()
+    if len(up) == 1 and len(up.lower()) == 1:
+        return up.lower()
+    low = c.lower()
+    return low if len(low) == 1 else c
+
+
+def _client_key(name):
+    return "".join(_fold(c) for c in _collapse_spaces(name))
+
+
+def same_client(a, b):
+    """Whether two names are the same client, as the core decides: equal after
+    collapsing white space, ignoring case. Like the core, no Unicode
+    normalisation (NFC), so é and e + U+0301 differ."""
+    return _client_key(a) == _client_key(b)
+
+
+def client_suggestions(clients):
+    """One entry per client: of folders whose names differ only in case, the
+    first (`clients --json` lists the oldest first, the one a run uses)."""
+    seen, out = set(), []
+    for c in clients:
+        k = _client_key(c.get("name", ""))
+        if k not in seen:
+            seen.add(k)
+            out.append(c)
+    return out
+
+
+def client_caption(text, clients):
+    """The line under the Client field. clients is None while the list of
+    client folders is not available (Google not connected, or the listing
+    failed); then nothing is said about whether the folder exists."""
+    name, problem = check_client_name(text)
+    if problem:
+        return problem
+    if not name:
+        return CLIENT_LAYOUT_HINT
+    if clients is None:
+        return ""
+    for c in clients:
+        existing = c.get("name", "")
+        if same_client(existing, name):
+            return "Existing client folder." if existing == name else 'Uses the existing folder "%s".' % existing
+    return "New client: this folder is created on the first run."
 
 
 def find_core():
@@ -247,7 +337,10 @@ class StepRow(QWidget):
 
 class ResultBox(QGroupBox):
     def __init__(self, r):
-        super().__init__(r.get("title", ""))
+        title = r.get("title", "")
+        if r.get("client"):
+            title = "%s / %s" % (r["client"], title)
+        super().__init__(title)
         lay = QVBoxLayout(self)
         if r.get("dry_run"):
             lay.addWidget(QLabel("Check only: %s characters · %s requests · voice %s · model %s" % (
@@ -328,9 +421,12 @@ class MainWindow(QMainWindow):
         self.credits = None
         self.wa_prefill = ""
         self.em_prefill = ""
-        # The client's name for --client (the core requires it). Phase 12
-        # replaces this attribute with the Client field.
-        self.client = ""
+        # Client folders from `clients --json`; clients_loaded is False while
+        # the list is not available (Google not connected, or it failed).
+        self.clients = []
+        self.clients_loaded = False
+        self.clients_busy = False
+        self.clients_requests = 0
         self.run_core = None
         self.job_count = 0
         self.current_job = None
@@ -394,6 +490,29 @@ class MainWindow(QMainWindow):
         self.drop_hint.setStyleSheet("color: palette(placeholder-text);")
         lay.addWidget(self.drop_hint)
 
+        # Client: every script in the run is filed under this client's Drive
+        # folder. Typed fresh each session: it is never saved, so a new
+        # client cannot inherit the last one's name.
+        lay.addWidget(QLabel("<b>Client</b>"))
+        self.client = QComboBox()
+        self.client.setEditable(True)
+        self.client.setInsertPolicy(QComboBox.NoInsert)
+        self.client.lineEdit().setPlaceholderText("Client name, e.g. Acme Media")
+        self.client.setToolTip("Every script in this run goes into this client's Drive folder")
+        # Suggest in a popup: inline completion would turn "Acme" into
+        # "Acme Media" without the user noticing.
+        completer = QCompleter(self.client.model(), self.client)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.client.setCompleter(completer)
+        self.client.editTextChanged.connect(self._client_changed)
+        lay.addWidget(self.client)
+        self.client_hint = QLabel()
+        self.client_hint.setTextFormat(Qt.PlainText)
+        self.client_hint.setWordWrap(True)
+        self.client_hint.setStyleSheet("color: palette(placeholder-text);")
+        lay.addWidget(self.client_hint)
+
         # 2. Voice and model
         grid = QGridLayout()
         self.voice = QComboBox()
@@ -425,7 +544,6 @@ class MainWindow(QMainWindow):
         self.estimate.setStyleSheet("color: palette(placeholder-text);")
         row.addWidget(self.estimate, 1)
         self.check_btn = QPushButton("Check")
-        self.check_btn.setToolTip("Check the scripts, voice and connections without spending credits")
         self.check_btn.clicked.connect(lambda: self.run(dry=True))
         self.run_btn = QPushButton(themed_icon(["media-playback-start"]), "Run")
         self.run_btn.setDefault(True)
@@ -484,8 +602,8 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidget(body)
         self.setCentralWidget(scroll)
-        self.resize(680, 820)
-        self._update_buttons()
+        self.resize(680, 920)
+        self._client_changed()
 
     def _menus(self):
         m = self.menuBar().addMenu("&File")
@@ -509,11 +627,13 @@ class MainWindow(QMainWindow):
 
     # Data ----------------------------------------------------------------
 
-    def refresh(self):
-        run_core(self, ["status", "--json"], self._got_status)
+    def refresh(self, with_clients=False):
+        """Status and settings. with_clients (on launch) also lists the client
+        folders when Google is connected."""
+        run_core(self, ["status", "--json"], lambda res: self._got_status(res, with_clients))
         run_core(self, ["config", "show", "--json"], self._got_config)
 
-    def _got_status(self, res):
+    def _got_status(self, res, with_clients=False):
         if not res.ok:
             self.append_log("Could not read the status: " + res.message())
             return
@@ -537,6 +657,8 @@ class MainWindow(QMainWindow):
             self.setup.hide()
         if connected.get("elevenlabs"):
             self.load_voices()
+        if with_clients and connected.get("google"):
+            self.refresh_clients()
         if self.settings:
             self.settings.update_status(self.status)
 
@@ -580,6 +702,55 @@ class MainWindow(QMainWindow):
         d = res.result() or {}
         self.credits = d.get("characters_left") if d.get("available") else None
         self._update_estimate()
+
+    # Client --------------------------------------------------------------
+
+    def refresh_clients(self):
+        """Lists the client folders for the Client field. A failure empties the
+        list and adds a log line; there is no error box."""
+        self.clients_requests += 1
+        seq = self.clients_requests
+        self.clients_busy = True
+
+        def done(res):
+            if seq != self.clients_requests:
+                return  # a newer listing is on its way
+            self.clients_busy = False
+            data = res.result() if res.ok else None
+            listed = data.get("clients") if isinstance(data, dict) else None
+            if not isinstance(listed, list):
+                self.append_log("Could not load the client folders: " + res.message())
+                self.set_clients(None)
+                return
+            self.set_clients([c for c in listed if isinstance(c, dict) and c.get("name")])
+
+        run_core(self, ["clients", "--json"], done)
+
+    def set_clients(self, clients):
+        """The client folders in Drive; None when the list is not available."""
+        self.clients = list(clients or [])
+        self.clients_loaded = clients is not None
+        text = self.client.currentText()
+        self.client.blockSignals(True)
+        self.client.clear()
+        for c in client_suggestions(self.clients):
+            self.client.addItem(c.get("name", ""), c.get("id", ""))
+        # Filling the list must not pick a client for the user.
+        self.client.setCurrentIndex(-1)
+        self.client.setEditText(text)
+        self.client.blockSignals(False)
+        self._client_changed()
+
+    def client_name(self):
+        """The client name as the core will use it; "" while it is empty or
+        one the core would refuse."""
+        return check_client_name(self.client.currentText())[0]
+
+    def _client_changed(self, *_):
+        hint = client_caption(self.client.currentText(), self.clients if self.clients_loaded else None)
+        self.client_hint.setText(hint)
+        self.client_hint.setVisible(bool(hint))
+        self._update_buttons()
 
     # Scripts -------------------------------------------------------------
 
@@ -661,12 +832,15 @@ class MainWindow(QMainWindow):
     def _update_buttons(self):
         running = self.run_core is not None
         has = bool(self.previews)
+        client = bool(self.client_name())
         self.run_btn.setVisible(not running)
         self.check_btn.setVisible(not running)
         self.cancel_btn.setVisible(running)
-        self.run_btn.setEnabled(has)
-        self.check_btn.setEnabled(has)
-        for w in (self.open_btn, self.remove_btn, self.clear_btn, self.voice, self.model, self.whatsapp, self.email, self.list):
+        self.run_btn.setEnabled(has and client)
+        self.check_btn.setEnabled(has and client)
+        self.run_btn.setToolTip("Make the voiceovers, file them in Drive and send the links" if client else "Type the client name")
+        self.check_btn.setToolTip("Check the scripts, voice and connections without spending credits" if client else "Type the client name")
+        for w in (self.open_btn, self.remove_btn, self.clear_btn, self.client, self.voice, self.model, self.whatsapp, self.email, self.list):
             w.setEnabled(not running)
         self.drop_hint.setVisible(not has)
 
@@ -684,14 +858,15 @@ class MainWindow(QMainWindow):
             args.append("--whatsapp=" + self.whatsapp.text())
         if self.email.text() != self.em_prefill:
             args.append("--email=" + self.email.text())
-        if self.client:
-            args.append("--client=" + self.client)
+        client = self.client_name()
+        if client:
+            args.append("--client=" + client)
         args.append("--")
         args += [p["file"] for p in self.previews]
         return args
 
     def run(self, dry=False):
-        if self.run_core or not self.previews:
+        if self.run_core or not self.previews or not self.client_name():
             return
         self._clear_run()
         self.job_count = len(self.previews)
@@ -751,6 +926,8 @@ class MainWindow(QMainWindow):
         self._update_buttons()
         if not dry and self.status and self.status.get("connected", {}).get("elevenlabs"):
             run_core(self, ["quota", "--json"], self._got_quota)
+        if not dry:
+            self.refresh_clients()  # a new client folder may exist now
 
     def show_error(self, ev):
         box = QFrame()
@@ -1121,6 +1298,7 @@ class SettingsDialog(QDialog):
                 st = settings_store()
                 st["google_account"] = a.get("email") or a.get("name") or ""
                 save_settings_store(st)
+                self.main.refresh_clients()
             self.auth_link.setText("")
 
         def ev(e):
@@ -1136,6 +1314,7 @@ class SettingsDialog(QDialog):
                 st = settings_store()
                 st.pop("google_account", None)
                 save_settings_store(st)
+                self.main.set_clients(None)
                 for e in res.events:
                     if e.get("type") == "warning":
                         self.set_notice(e.get("message", ""), error=True)
@@ -1188,8 +1367,13 @@ DEMO_PREVIEWS = [
      "effective_voice": "Rachel", "whatsapp": ["+8801712345678"], "email": ["editor@example.com"], "characters": 4213,
      "requests": 1, "mp3_path": "/home/editor/Scripts/Agentic AI Ep 3 - Tool Calling.mp3", "warnings": []},
 ]
+DEMO_CLIENTS = [
+    {"name": "Acme Media", "id": "1Client0AcmeMedia", "url": "https://drive.google.com/drive/folders/1Client0AcmeMedia"},
+    {"name": "Globex Studios", "id": "1Client0Globex", "url": "https://drive.google.com/drive/folders/1Client0Globex"},
+]
 DEMO_RESULT = {
     "file": DEMO_PREVIEWS[0]["file"], "title": DEMO_PREVIEWS[0]["title"], "ok": True, "voice": "Rachel",
+    "client": "Acme Media", "client_folder_id": "1Client0AcmeMedia",
     "model": "eleven_multilingual_v2", "characters": 4213, "requests": 1,
     "mp3_path": DEMO_PREVIEWS[0]["mp3_path"], "folder_url": "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp",
     "sharing": [{"type": "anyone", "role": "reader"}, {"type": "user", "role": "reader", "email_address": "editor@example.com"}],
@@ -1216,7 +1400,7 @@ def screenshots(out_dir):
     data so no core or account is needed."""
     os.makedirs(out_dir, exist_ok=True)
     win = MainWindow()
-    win.resize(680, 820)
+    win.resize(680, 940)
     win.show()
     QApplication.processEvents()
     saved = []
@@ -1231,6 +1415,8 @@ def screenshots(out_dir):
     win.status = DEMO_STATUS
     win.config = DEMO_CONFIG
     win.previews = list(DEMO_PREVIEWS)
+    win.set_clients(DEMO_CLIENTS)
+    win.client.setEditText("Acme Media")
     win.credits = 82000
     for name in ("Rachel", "Sarah - Mature, Reassuring, Confident", "Aria"):
         win.voice.addItem(name, name)
@@ -1268,7 +1454,7 @@ def main():
     win.show()
     if not find_core():
         QMessageBox.critical(win, APP_NAME, "The scriptcast core was not found next to the app or on PATH. Reinstall Scriptcast.")
-    win.refresh()
+    win.refresh(with_clients=True)
     files = [a for a in sys.argv[1:] if not a.startswith("-") and a.lower().endswith(".txt")]
     if files:
         win.add_files(files)

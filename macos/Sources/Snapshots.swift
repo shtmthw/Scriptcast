@@ -15,10 +15,10 @@ enum Snapshots {
     static func run(into dir: String) {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let state = demoState()
-        save(MainView().environmentObject(state), size: CGSize(width: 640, height: 980), to: dir + "/main-result.png")
+        save(MainView().environmentObject(state), size: CGSize(width: 640, height: 1080), to: dir + "/main-result.png")
         let empty = AppState()
         empty.demo = true
-        save(MainView().environmentObject(empty), size: CGSize(width: 640, height: 640), to: dir + "/main-empty.png")
+        save(MainView().environmentObject(empty), size: CGSize(width: 640, height: 720), to: dir + "/main-empty.png")
         for tab in [SettingsTab.accounts, .whatsapp, .email, .general] {
             state.settingsTab = tab
             save(SettingsView().environmentObject(state), size: CGSize(width: 560, height: 560), to: dir + "/settings-\(tab.rawValue).png")
@@ -50,6 +50,12 @@ enum Snapshots {
             effectiveVoice: "Rachel", whatsapp: ["+8801712345678"], email: ["editor@example.com"], characters: 4213,
             requests: 1, mp3Path: "/Users/editor/Scripts/Agentic AI Ep 3 - Tool Calling.mp3", warnings: [])
         s.scripts = [ScriptItem(preview: preview)]
+        s.client = "Acme Media"
+        s.clients = [
+            ClientFolder(name: "Acme Media", id: "1Client0AcmeMedia", url: "https://drive.google.com/drive/folders/1Client0AcmeMedia"),
+            ClientFolder(name: "Globex Studios", id: "1Client0Globex", url: "https://drive.google.com/drive/folders/1Client0Globex"),
+        ]
+        s.clientsLoaded = true
         s.voices = [Voice(voiceId: "voice000000000000001", name: "Rachel", category: "premade"),
                     Voice(voiceId: "voice000000000000002", name: "Aria", category: "premade")]
         s.models = [ElevenModel(modelId: "eleven_multilingual_v2", name: "Eleven Multilingual v2", maxCharacters: 10000)]
@@ -69,6 +75,7 @@ enum Snapshots {
             file: preview.file, title: preview.title, ok: true, dryRun: false, voice: "Rachel", model: "eleven_multilingual_v2",
             characters: 4213, requests: 1, creditsLeft: 82000, mp3Path: preview.mp3Path, folderId: "1AbCdEfGhIjKlMnOp",
             folderUrl: "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp",
+            client: "Acme Media", clientFolderId: "1Client0AcmeMedia",
             sharing: [Grant(type: "anyone", role: "reader", emailAddress: nil, error: nil),
                       Grant(type: "user", role: "reader", emailAddress: "editor@example.com", error: nil)],
             deliveries: [Delivery(channel: "whatsapp", to: "+8801712345678", status: "opened", detail: nil),
@@ -120,12 +127,42 @@ enum SelfTest {
         let parse = await Core().run(["parse", "--json", "--", file])
         let previews = parse.results(Preview.self)
         check(previews.count == 1 && !(previews.first?.title.isEmpty ?? true), "parse --json decodes: \(previews.first?.title ?? "nothing")")
-        let run = await Core().run(["run", "--json", "--dry-run", "--client", "Self Test", "--", file])
+        let run = await Core().run(["run", "--json", "--dry-run", "--client=Self Test", "--", file])
         let results = run.results(RunResult.self)
         check(results.count == 1 && results.first?.dryRun == true, "run --dry-run decodes (exit \(run.exitCode))")
         check(run.events.contains { $0.type == "step" && $0.step == "tts" && $0.state == "skipped" }, "run --dry-run step events")
+        check(results.first?.client == "Self Test", "run --dry-run result names the client: \(results.first?.client ?? "none")")
+        let clients = await Core().run(["clients", "--json"])
+        check(clients.exitCode == 2 && clients.error?.code == "google_not_connected",
+              "clients without Google gives google_not_connected (exit \(clients.exitCode), \(clients.error?.code ?? "no code"))")
         let quota = await Core().run(["quota", "--json"])
         check(quota.exitCode == 2 && quota.error?.code == "eleven_auth", "quota without a key gives eleven_auth")
+
+        // The Client field's rules (ClientName) agree with the core's.
+        let hundred = String(repeating: "\u{995}", count: 99) + "x"
+        let names: [(String, String)] = [
+            ("spaces and a tab", "  acme \t  Media "),
+            ("no-break and ideographic spaces", "Acme\u{a0}\u{3000}Media"),
+            ("a zero-width space", "Acme\u{200b}Media"),
+            ("only a tab", "\t"),
+            ("a newline", "Acme\nMedia"),
+            ("U+0085", "Acme\u{85}Media"),
+            ("U+2028", "Acme\u{2028}Media"),
+            ("100 characters", hundred),
+            ("101 characters", hundred + "y"),
+        ]
+        for (label, name) in names {
+            let out = await Core().run(["run", "--json", "--dry-run", "--client=" + name, "--", file])
+            let refused = out.exitCode == 2 && out.error?.code == "client_invalid"
+            let core: String? = refused ? nil : (out.results(RunResult.self).first?.client ?? "exit \(out.exitCode)")
+            let app = ClientName(name).normalized
+            check(core == app, "client name rule, \(label): core \(core ?? "refuses"), app \(app ?? "refuses")")
+        }
+        check(ClientName.same("Acme Media", "  ACME \t media "), "same client ignoring case and spaces")
+        check(ClientName.same("\u{3a9}mega", "\u{3c9}MEGA"), "same client: Greek case")
+        check(!ClientName.same("Stra\u{df}e", "STRASSE"), "simple case folding only, as the core")
+        check(!ClientName.same("\u{e9}", "e\u{301}"), "no Unicode normalisation, as the core")
+        check(ClientName("   ") == .empty && ClientName("") == .empty, "an empty client name")
         return failures.isEmpty ? 0 : 1
     }
 }

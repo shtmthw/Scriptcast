@@ -648,3 +648,84 @@ On branch `client-folders`, made from `Development`. Not committed or pushed. Th
 - "Core CLI contract": `run --client NAME`, the `clients` row, `client`/`client_folder_id` in the result example and notes, `client_invalid` in the codes list, exit code 2 note.
 - "Build phases": a line pointing at the new section.
 - README: the Drive layout, same-title rules, `--client` in every `run` example, `scriptcast clients`.
+
+## 2026-12-08 · Phase 12: Client field in both apps · done here (CI, which is the first time the Swift compiles, and the Mac checks with a real Drive are the owner's)
+
+On branch `client-folders`. Not committed or pushed. No Go code changed; no CLI or event changes.
+
+**Files changed**
+- `linux/scriptcast_gui.py`:
+  - The client name rules, mirroring the core: `check_client_name` (`google.NormalizeClientName`), `same_client` (`SameClient`), `client_suggestions` and `client_caption`.
+  - `self.client` is now an editable `QComboBox` directly under Scripts. It has a `client_hint` caption, uses popup completion, and never adds typed names to the list.
+  - `refresh_clients()` and `set_clients()`. `refresh(with_clients=True)` on launch lists the clients only when Google is connected. Connecting Google lists them, and so does each real run. Disconnecting empties the list.
+  - Run and Check are enabled only with a valid client; otherwise their tooltip is "Type the client name". The field is disabled while running.
+  - `--client=<normalised name>` goes right before `--`.
+  - The result heading is "<client> / <title>".
+  - Screenshots: client "Acme Media" with two suggestions. The window is 920 px tall (screenshots 940).
+- `linux/test_gui.py`:
+  - The fake core gains `clients`, `auth`, a Google-connected switch and `client` in run results.
+  - 12 new tests: 5 for the name rules, 5 for the GUI, 2 with the real core.
+  - `tearDown` cancels a leftover run, so a failing test can no longer hang on the "Cancel it and quit?" box.
+- `macos/Sources/AppState.swift`:
+  - `ClientName`, the same rules: `init` normalises or refuses, `same`, `key`, `identical`.
+  - `client`, `clients` and `clientsLoaded`, plus `normalizedClient`, `clientSuggestions` and `clientCaption`.
+  - `refreshClients()` runs on launch when Google is connected, after Connect Google succeeds, and after each real run. Disconnecting empties the list.
+  - `run` needs a client and passes `--client=` before `--`.
+- `macos/Sources/Core.swift`: `RunResult.client` and `clientFolderId`; `ClientFolder`, `ClientsData`.
+- `macos/Sources/MainView.swift`:
+  - A Client section under Scripts: a `TextField` with the prompt "Client name, e.g. Acme Media", a chevron `Menu` (disabled when empty) and the caption.
+  - Run and Check are disabled without a client, with the help text "Type the client name".
+  - The result heading is "<client> / <title>".
+- `macos/Sources/Snapshots.swift`:
+  - The demo state has client "Acme Media" and two suggestions. The main windows are drawn taller (1080 and 720).
+  - SelfTest also checks:
+    - The dry run's `client` is "Self Test".
+    - `clients --json` without Google gives exit 2 and `google_not_connected`.
+    - 9 names run through both `ClientName` and the core (`run --dry-run --client=…`) and must agree.
+    - 5 checks of the matching rules.
+- `README.md` (a paragraph on the Client field), `docs/PLAN.md` (below).
+
+**Tests run**
+- `python3 -m unittest linux/test_gui.py`, offscreen, with `SCRIPTCAST_REAL_CORE` set to a build of this tree: 23 pass (12 new).
+  - Done when:
+    - The fake core's `clients` answer fills the combo box. Two folders that differ only in case show once, the older kept. Typed text survives a refill, and filling picks nothing.
+    - Run and Check are disabled for "", spaces, spaces plus tabs, and 101 characters, and `run()` then starts nothing.
+    - The run arguments end `--client=Acme Media`, `--`, file, and "  Acme \t  Media " is sent normalised.
+    - The real-core dry run passes with the field set, and its result is headed "Self Test / Agentic AI Ep 3 - Tool Calling".
+  - Also:
+    - Every caption state, including a failed listing: no caption about existence, a log line, no error box.
+    - The refresh points: launch with and without Google, no listing on a settings refresh or a dry run, listing after a real run and after connecting, disconnect empties the list.
+    - The field is disabled while running.
+    - The client is not saved across launches.
+    - `check_client_name` against the core's 27 Go cases plus 3 more (other Unicode spaces, a zero-width space, a lone newline).
+    - The real core and the GUI agree on 13 names (`test_client_rules_match_the_core`), and `clients` without Google gives no error box.
+- Mutation checks on the Linux GUI: 18 mutants, 17 caught. They covered the merge of same-named folders, every refresh point, the Run guard and button state, simple case folding, U+2028, tabs, the length unit, the caption, raw text in `--client`, the field while running, an auto-picked client, the heading and a failed listing. One survived: the guard that lets the newest listing win when two overlap (no test runs two at once).
+- Linux screenshots (Breeze) checked by eye: the empty window shows the field, its placeholder and the layout caption; the result window shows "Acme Media", "Existing client folder." and the "Acme Media / …" heading.
+- Go (unchanged): `gofmt -l .` empty; `go vet ./...` clean for linux/amd64 and darwin/arm64; `go test -race -count=1 ./...` passes.
+- **Not run here:**
+  - Swift: no compiler on this machine. The diff was reviewed by hand, and one whitespace error was found and fixed.
+  - The CI macOS job (build, `--selftest`, screenshots).
+  - The owner's five Mac checks with a real Drive.
+
+**Assumptions**
+- A name the rules refuse (a control character, over 100 characters) disables Run and Check like an empty one. The caption then shows the core's own message. The help text stays "Type the client name".
+- The empty-field caption is the literal text "The link goes to Drive folder <client> / <title>.". When the list isn't available, there is no caption at all.
+- Matching mirrors the core:
+  - White space collapsed.
+  - Simple case folding: per character, lower(upper(c)) when both are single characters, else lower(c), and dotless ı is kept apart, as Go does.
+  - Strings are compared by code point: Swift's `==` would treat é and e + U+0301 as equal, and the core does not.
+- "Existing client folder." means the typed name equals the folder's actual name exactly. Any other match says "Uses the existing folder "<name>"."
+- Not in the spec:
+  - Disconnecting Google empties the list.
+  - Linux uses popup completion: Qt's default inline completion would silently turn "Acme" into "Acme Media".
+  - A settings refresh does not list the clients again (only launch, Connect Google and real runs do).
+- SelfTest assumes no Google connection, as it already assumes no ElevenLabs key; on a Mac with Google connected, the `clients` check fails.
+- `linux/__pycache__/*.pyc` are tracked in git (since f85249f), and every test run rewrites them. They were restored, not committed. Suggest untracking them and adding `__pycache__/` to `.gitignore`.
+- `bugs.txt` (untracked) was read but not acted on; it is outside this phase.
+
+**PLAN.md edits**
+- macOS app, "Main window, top to bottom", item 1: the Client field sits directly under Scripts (Phase 12).
+
+**Next**
+- Push `client-folders` and check every CI job (the macOS job compiles the Swift for the first time), the self-test lines and the Client field in both apps' screenshots.
+- Then the five Mac checks in PLAN.md, and merge into `Development` (PLAN.md: only after Phase 12 passes; never tag from the branch).

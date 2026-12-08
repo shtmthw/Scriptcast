@@ -70,10 +70,108 @@ enum Fix {
     }
 }
 
+/// The Client field's rules, exactly as the core applies them
+/// (google.NormalizeClientName and SameClient in internal/google/clients.go;
+/// the Linux app has the same in check_client_name). Keep them in step.
+enum ClientName: Equatable {
+    case empty
+    /// A name the core would refuse, with the core's reason.
+    case refused(String)
+    /// The normalised name: white space runs collapsed to one space, trimmed.
+    case ok(String)
+
+    static let maxLength = 100
+
+    init(_ text: String) {
+        // Swift strings are always valid Unicode, so the core's UTF-8 check
+        // has nothing to catch here.
+        for u in text.unicodeScalars where u != "\t" {
+            if u.properties.generalCategory == .control || u == "\u{2028}" || u == "\u{2029}" {
+                self = .refused("The client name contains a line break or another control character (U+\(String(format: "%04X", u.value))); type the name on one line")
+                return
+            }
+        }
+        let name = ClientName.collapse(text)
+        let length = name.unicodeScalars.count
+        if length == 0 {
+            self = .empty
+        } else if length > ClientName.maxLength {
+            self = .refused("The client name is \(length) characters long; the limit is \(ClientName.maxLength)")
+        } else {
+            self = .ok(name)
+        }
+    }
+
+    /// The name the core will use, or nil when it is empty or refused.
+    var normalized: String? {
+        if case .ok(let name) = self { return name }
+        return nil
+    }
+
+    /// Splits on Unicode white space (Go's unicode.IsSpace, which is the
+    /// White_Space property) and joins the pieces with one space.
+    static func collapse(_ text: String) -> String {
+        var words: [String] = []
+        var word = String.UnicodeScalarView()
+        for u in text.unicodeScalars {
+            if u.properties.isWhitespace {
+                if !word.isEmpty {
+                    words.append(String(word))
+                    word = String.UnicodeScalarView()
+                }
+            } else {
+                word.append(u)
+            }
+        }
+        if !word.isEmpty { words.append(String(word)) }
+        return words.joined(separator: " ")
+    }
+
+    /// Whether two names are the same client, as the core decides: equal
+    /// after collapsing white space, ignoring case. Scalars are compared, not
+    /// Swift strings, because Swift's == treats é and e + U+0301 as equal and
+    /// the core has no Unicode normalisation (NFC).
+    static func same(_ a: String, _ b: String) -> Bool {
+        key(a) == key(b)
+    }
+
+    static func key(_ name: String) -> [Unicode.Scalar] {
+        collapse(name).unicodeScalars.map(fold)
+    }
+
+    /// Exact (scalar by scalar) equality, without Swift's canonical equivalence.
+    static func identical(_ a: String, _ b: String) -> Bool {
+        a.unicodeScalars.elementsEqual(b.unicodeScalars)
+    }
+
+    /// One scalar in Go's simple case folding (strings.EqualFold): no
+    /// one-to-many mappings, so ß stays apart from SS, and dotless ı from i.
+    private static func fold(_ u: Unicode.Scalar) -> Unicode.Scalar {
+        if u == "\u{131}" { return u }
+        if let up = single(u.properties.uppercaseMapping), let low = single(up.properties.lowercaseMapping) {
+            return low
+        }
+        return single(u.properties.lowercaseMapping) ?? u
+    }
+
+    private static func single(_ s: String) -> Unicode.Scalar? {
+        let scalars = s.unicodeScalars
+        return scalars.count == 1 ? scalars.first : nil
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     // Scripts and choices.
     @Published var scripts: [ScriptItem] = []
+    /// The client every script in the run is filed under. Kept while the app
+    /// is open but never saved, so a new client can't inherit the last name.
+    @Published var client = ""
+    /// The client folders in Drive, from `clients --json`.
+    @Published var clients: [ClientFolder] = []
+    /// False while the list is not available (Google not connected, or the
+    /// listing failed): then the caption says nothing about existence.
+    @Published var clientsLoaded = false
     @Published var voices: [Voice] = []
     @Published var models: [ElevenModel] = []
     /// "" means "From file"; otherwise a voice ID.
@@ -124,6 +222,56 @@ final class AppState: ObservableObject {
         await refreshConfig()
         if status?.connected.elevenlabs == true {
             await refreshVoices()
+        }
+        if status?.connected.google == true {
+            await refreshClients()
+        }
+    }
+
+    /// Lists the client folders for the Client menu: on launch, after
+    /// connecting Google and after each real run. A failure empties the list
+    /// and adds a log line; there is no error banner.
+    func refreshClients() async {
+        if demo { return }
+        let out = await Core().run(["clients", "--json"])
+        if let d = out.result(ClientsData.self) {
+            clients = d.clients
+            clientsLoaded = true
+        } else {
+            clients = []
+            clientsLoaded = false
+            appendLog("Could not load the client folders: \(out.failureMessage)")
+        }
+    }
+
+    // MARK: Client
+
+    /// The client name the core will use, or nil while it is empty or refused.
+    var normalizedClient: String? { ClientName(client).normalized }
+
+    /// One menu entry per client: of folders whose names differ only in case,
+    /// the first (`clients --json` lists the oldest first, the one a run uses).
+    var clientSuggestions: [ClientFolder] {
+        var seen = Set<[Unicode.Scalar]>()
+        return clients.filter { seen.insert(ClientName.key($0.name)).inserted }
+    }
+
+    /// The line under the Client field, or nil for none.
+    var clientCaption: String? {
+        switch ClientName(client) {
+        case .empty:
+            return "The link goes to Drive folder <client> / <title>."
+        case .refused(let why):
+            return why
+        case .ok(let name):
+            guard clientsLoaded else { return nil }
+            guard let match = clients.first(where: { ClientName.same($0.name, name) }) else {
+                return "New client: this folder is created on the first run."
+            }
+            if ClientName.identical(match.name, name) {
+                return "Existing client folder."
+            }
+            return "Uses the existing folder \"\(match.name)\"."
         }
     }
 
@@ -222,7 +370,7 @@ final class AppState: ObservableObject {
     // MARK: Run
 
     func run(dryRun: Bool = false) {
-        guard !running, !scripts.isEmpty else { return }
+        guard !running, !scripts.isEmpty, let clientName = normalizedClient else { return }
         running = true
         steps = Step.allCases.map { StepRow(step: $0) }
         results = []
@@ -236,6 +384,7 @@ final class AppState: ObservableObject {
         if !modelChoice.isEmpty { args += ["--model", modelChoice] }
         if whatsapp != whatsappPrefill { args.append("--whatsapp=" + whatsapp) }
         if email != emailPrefill { args.append("--email=" + email) }
+        args.append("--client=" + clientName)
         args.append("--")
         args += scripts.map { $0.preview.file }
         appendLog("Running \(scripts.count) script\(scripts.count == 1 ? "" : "s")")
@@ -252,7 +401,10 @@ final class AppState: ObservableObject {
             }
             self.running = false
             self.runCore = nil
-            if !dryRun { await self.refreshVoices() }
+            if !dryRun {
+                await self.refreshVoices()
+                await self.refreshClients() // a new client folder may exist now
+            }
         }
     }
 
@@ -378,6 +530,7 @@ final class AppState: ObservableObject {
         authURL = nil
         await refreshStatus()
         await refreshConfig()
+        if out.ok { await refreshClients() }
     }
 
     func disconnectGoogle() async {
@@ -385,7 +538,11 @@ final class AppState: ObservableObject {
         var msg = "Disconnected."
         for e in out.events where e.type == "warning" { msg = e.message ?? msg }
         finish(out, success: msg)
-        if out.ok { googleAccount = "" }
+        if out.ok {
+            googleAccount = ""
+            clients = []
+            clientsLoaded = false
+        }
         await refreshStatus()
     }
 

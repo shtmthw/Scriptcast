@@ -265,7 +265,7 @@ A native SwiftUI app that builds with the Xcode Command Line Tools alone, so nei
 
 ### Main window, top to bottom
 
-1. Scripts: drop zone plus "Open…" (multiple `.txt`). Each row shows title, characters, voice and recipients from the header.
+1. Scripts: drop zone plus "Open…" (multiple `.txt`). Each row shows title, characters, voice and recipients from the header. Directly under it, the Client field (Phase 12; see "Client folders").
 2. Voice picker filled from `voices --json`, with "From file" as the first item. Model picker.
 3. Recipients: WhatsApp and Email fields, prefilled from the header.
 4. Estimate line, for example "4,213 characters · 1 request · 82,000 credits left".

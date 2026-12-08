@@ -42,6 +42,8 @@ Open Scriptcast, then **Settings** (⌘, on macOS, Settings → Configure on Lin
 2. **General:** set the default country code (for example `880`) if numbers are written with a leading 0.
 3. **WhatsApp** and **Email:** the defaults need no setup. WhatsApp opens with the message typed (you press Send), and email goes out as a Google Drive share invite. For fully automatic WhatsApp, see [docs/SETUP.md](docs/SETUP.md).
 
+Then add scripts, type the **Client** (or pick one of the client folders already in Drive from its list), and press Check or Run. Run stays greyed out until a client is typed. The line under the field says whether the client's folder exists or is created on the first run. The app never remembers the client between launches, so each session starts with an empty field.
+
 The agency's one-time setup (Google Cloud OAuth client, ElevenLabs key, Meta WhatsApp) is in [docs/SETUP.md](docs/SETUP.md).
 
 ## Script files

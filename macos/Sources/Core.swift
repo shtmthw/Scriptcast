@@ -300,8 +300,24 @@ struct RunResult: Decodable {
     let mp3Path: String?
     let folderId: String?
     let folderUrl: String?
+    /// The client folder's actual name (in a dry run, the name typed,
+    /// normalised); nil from a core older than client folders.
+    let client: String?
+    /// The client folder; nil in a dry run.
+    let clientFolderId: String?
     let sharing: [Grant]?
     let deliveries: [Delivery]
+}
+
+/// A client folder in Drive, from `clients --json`.
+struct ClientFolder: Decodable, Hashable, Identifiable {
+    let name: String
+    let id: String
+    let url: String
+}
+
+struct ClientsData: Decodable {
+    let clients: [ClientFolder]
 }
 
 struct AuthData: Decodable {
