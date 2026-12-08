@@ -904,3 +904,16 @@ Owner request, not a PLAN.md phase: fix the bugs in `bugs.txt` (untracked, left 
 **PLAN.md edits**: parse step (local MP3 clash), CLI contract (no line-breaking characters in `--json` lines), macOS build rules (both apps' failure reporting, quitting, results, Open during a run, "Connected as").
 
 **Release**: Development is fast-forwarded into `main`, which publishes v0.1.1.
+
+## 2026-12-08 · Built-in Google OAuth client and v0.1.2 · done (consent-screen status is the owner's)
+
+Owner request, not a PLAN.md phase: build the agency's Google OAuth client into releases so a new user only enters the ElevenLabs key and presses Connect Google Drive (WhatsApp optional). No code, CLI or event-schema change.
+
+- Found: v0.1.0 and v0.1.1 had no built-in client. The repo had no Actions secrets, so the build scripts compiled without one (`status` said "OAuth client: none"; no client ID or `GOCSPX-` secret in the v0.1.1 Linux binary).
+- Done: set the repo secrets `SCRIPTCAST_GOOGLE_CLIENT_ID` and `SCRIPTCAST_GOOGLE_CLIENT_SECRET` from the owner's Desktop-app `client_secret.json` (client `876186715551-q1uee0mitcsntgq6oqfub7p848okqteu`), piped to `gh secret set` on stdin.
+- Checked: a local `ARCHS=amd64 scripts/build-linux.sh` with the client reports "OAuth client: built in", and the generated `internal/buildinfo` file is deleted after the build (tree clean). Defaults already need no setup for WhatsApp (click-to-chat) or email (Drive invite), and the scope defaults to `drive.file` (non-sensitive, no Google verification); both apps show "Built in" and need no import.
+- Tests: `go vet ./...` clean; `go test ./...` passes.
+- Files changed: `docs/SETUP.md` (when the secrets were set, how to rotate them), this log.
+- Owner checks: in Google Cloud, the app must be **published** (Audience → In production) with the Drive API enabled, or only listed test users can connect and tokens expire every 7 days. Then, on a clean machine, install v0.1.2 and connect Drive without importing a JSON.
+
+**Release**: Development is fast-forwarded into `main`, which publishes v0.1.2 with the client built in.

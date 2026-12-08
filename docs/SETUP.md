@@ -16,7 +16,7 @@ Scriptcast signs in to Google as an installed desktop app (loopback redirect wit
 
 Then choose how editors get the client:
 
-- **Built into releases (agency default):** in the GitHub repository, **Settings → Secrets and variables → Actions**, add `SCRIPTCAST_GOOGLE_CLIENT_ID` and `SCRIPTCAST_GOOGLE_CLIENT_SECRET` from the JSON. Release builds bake them in; they are never committed. Google treats desktop-app secrets as non-confidential, but keep them out of the repository anyway.
+- **Built into releases (agency default):** in the GitHub repository, **Settings → Secrets and variables → Actions**, add `SCRIPTCAST_GOOGLE_CLIENT_ID` and `SCRIPTCAST_GOOGLE_CLIENT_SECRET` from the JSON. Release builds bake them in; they are never committed. Google treats desktop-app secrets as non-confidential, but keep them out of the repository anyway. Set on Dec 8, 2026 (client `876186715551-q1uee0mitcsntgq6oqfub7p848okqteu.apps.googleusercontent.com`), first shipped in v0.1.2; earlier releases have no built-in client. To set or rotate them from the downloaded JSON without the values touching a command line: `jq -j .installed.client_id client_secret.json | gh secret set SCRIPTCAST_GOOGLE_CLIENT_ID` and `jq -j .installed.client_secret client_secret.json | gh secret set SCRIPTCAST_GOOGLE_CLIENT_SECRET`, then merge into `main`.
 - **Imported:** each editor uses **Settings → Accounts → Import client_secret.json…** (or `scriptcast auth google --client-json client_secret.json`).
 
 The "Full Drive access" toggle switches to the `drive` scope, which is restricted: for use beyond your own test users, Google requires verification. Leave it off unless Scriptcast must write into folders people made by hand.
