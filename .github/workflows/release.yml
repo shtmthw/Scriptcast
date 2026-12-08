@@ -113,6 +113,18 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test ./...
+      - name: Real Keychain round trip (secrets through security -i)
+        # bugs.txt: the Keychain backend had never run for real. A throwaway
+        # keychain, unlocked and made the default, so nothing prompts and the
+        # runner's login keychain is left alone.
+        run: |
+          kc="$RUNNER_TEMP/scriptcast-test.keychain-db"
+          security create-keychain -p ci "$kc"
+          security set-keychain-settings "$kc"
+          security unlock-keychain -p ci "$kc"
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$kc"
+          SCRIPTCAST_LIVE_SECRETS=1 go test ./internal/secrets -run TestLiveBackend -count=1 -v
       - name: Build Scriptcast.app
         run: ZIP=1 scripts/build-macos.sh
       - name: App and core agree on the JSON (self-test, no account needed)
