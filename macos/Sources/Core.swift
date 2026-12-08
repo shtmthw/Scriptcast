@@ -118,6 +118,16 @@ final class Core {
     /// core's standard input, then closed; it never goes into arguments or
     /// the environment. `onEvent` is called on the main actor for each
     /// event as it arrives.
+    ///
+    /// Nothing here waits on a thread. This used to end with waitUntilExit(),
+    /// which sleeps in the current thread's run loop until the exit wakes it.
+    /// After an await, a Swift task can resume on another worker thread, and
+    /// then the wakeup did not always reach it: on CI the core had exited and
+    /// been reaped, yet the app sat in -[NSConcreteTask waitUntilExit] for
+    /// good. readToEnd() in a detached task and FileHandle.bytes also held
+    /// one of the few shared worker threads (one per CPU) while waiting. Now
+    /// the exit status comes from terminationHandler, and the pipes are read
+    /// by dispatch callbacks as data arrives.
     func run(_ args: [String], stdin: String? = nil, onEvent: (@MainActor (CoreEvent) -> Void)? = nil) async -> CoreOutput {
         var output = CoreOutput()
         guard let url = Core.executableURL() else {
@@ -135,9 +145,17 @@ final class Core {
         p.standardError = err
         p.standardInput = input
 
+        // Set up before run(), so neither the exit nor any output is missed.
+        let exited = Pending<Int32>()
+        p.terminationHandler = { exited.resolve($0.terminationStatus) }
+        let lines = Core.lines(of: out.fileHandleForReading)
+        let errData = Core.readAll(err.fileHandleForReading)
+
         do {
             try p.run()
         } catch {
+            out.fileHandleForReading.readabilityHandler = nil
+            err.fileHandleForReading.readabilityHandler = nil
             output.exitCode = 126
             output.stderr = "Cannot start the Scriptcast core: \(error.localizedDescription)"
             return output
@@ -149,30 +167,131 @@ final class Core {
         }
         try? input.fileHandleForWriting.close()
 
-        let errHandle = err.fileHandleForReading
-        let errTask = Task.detached { () -> Data in
-            (try? errHandle.readToEnd()) ?? Data()
-        }
-
-        do {
-            for try await line in out.fileHandleForReading.bytes.lines {
-                let data = Data(line.utf8)
-                guard let ev = try? Core.decoder.decode(CoreEvent.self, from: data) else { continue }
-                output.events.append(ev)
-                output.lines.append(data)
-                if let onEvent = onEvent {
-                    await onEvent(ev)
-                }
+        for await line in lines {
+            guard let ev = try? Core.decoder.decode(CoreEvent.self, from: line) else { continue }
+            output.events.append(ev)
+            output.lines.append(line)
+            if let onEvent = onEvent {
+                await onEvent(ev)
             }
-        } catch {
-            // The pipe broke; the exit code below tells what happened.
         }
-        let errData = await errTask.value
-        output.stderr = String(decoding: errData, as: UTF8.self)
-        p.waitUntilExit()
-        output.exitCode = p.terminationStatus
+        let errBytes = await errData.value
+        output.stderr = String(decoding: errBytes, as: UTF8.self)
+        output.exitCode = await exited.value
+        // The pipes' file handles must outlive their readers.
+        withExtendedLifetime((out, err)) {}
         setProcess(nil)
         return output
+    }
+
+    /// The core's stdout as lines, split on "\n" only. (`bytes.lines` also
+    /// splits at U+0085, U+2028 and U+2029, and Go's JSON leaves U+0085
+    /// unescaped inside strings, so such an event came apart.)
+    private static func lines(of handle: FileHandle) -> AsyncStream<Data> {
+        AsyncStream { continuation in
+            let pending = PipeBytes()
+            PipeReader.start(handle, onData: { chunk in
+                pending.data.append(chunk)
+                while let newline = pending.data.firstIndex(of: 0x0A) {
+                    continuation.yield(Data(pending.data[pending.data.startIndex..<newline]))
+                    pending.data.removeSubrange(pending.data.startIndex...newline)
+                }
+            }, onEnd: {
+                if !pending.data.isEmpty {
+                    continuation.yield(pending.data)
+                }
+                continuation.finish()
+            })
+        }
+    }
+
+    /// Everything read from `handle` up to end of file.
+    private static func readAll(_ handle: FileHandle) -> Pending<Data> {
+        let result = Pending<Data>()
+        let buffer = PipeBytes()
+        PipeReader.start(handle, onData: { buffer.data.append($0) }, onEnd: { result.resolve(buffer.data) })
+        return result
+    }
+}
+
+/// Bytes gathered by one PipeReader; only its callbacks touch them.
+private final class PipeBytes {
+    var data = Data()
+}
+
+/// Reads a pipe from FileHandle's readability callback: one read(2) each
+/// time data (or end of file) is waiting, so it never blocks a thread.
+/// `onData` gets the chunks in order, then `onEnd` is called once.
+private final class PipeReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+    private var ended = false
+    private let onData: (Data) -> Void
+    private let onEnd: () -> Void
+
+    private init(onData: @escaping (Data) -> Void, onEnd: @escaping () -> Void) {
+        self.onData = onData
+        self.onEnd = onEnd
+    }
+
+    static func start(_ handle: FileHandle, onData: @escaping (Data) -> Void, onEnd: @escaping () -> Void) {
+        let reader = PipeReader(onData: onData, onEnd: onEnd)
+        handle.readabilityHandler = { h in reader.readable(h) }
+    }
+
+    private func readable(_ h: FileHandle) {
+        lock.lock()
+        defer { lock.unlock() }
+        if ended { return }
+        let fd = h.fileDescriptor
+        let n = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+        if n > 0 {
+            onData(Data(chunk[0..<n]))
+            return
+        }
+        if n < 0 && (errno == EINTR || errno == EAGAIN) {
+            return
+        }
+        // End of file, or the pipe failed: either way nothing more comes.
+        ended = true
+        h.readabilityHandler = nil
+        onEnd()
+    }
+}
+
+/// A value that arrives once, from any thread, and is awaited without
+/// holding a thread.
+private final class Pending<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Value?
+    private var waiter: CheckedContinuation<Value, Never>?
+
+    func resolve(_ value: Value) {
+        lock.lock()
+        if result != nil {
+            lock.unlock()
+            return
+        }
+        result = value
+        let w = waiter
+        waiter = nil
+        lock.unlock()
+        w?.resume(returning: value)
+    }
+
+    var value: Value {
+        get async {
+            await withCheckedContinuation { (c: CheckedContinuation<Value, Never>) in
+                lock.lock()
+                if let r = result {
+                    lock.unlock()
+                    c.resume(returning: r)
+                } else {
+                    waiter = c
+                    lock.unlock()
+                }
+            }
+        }
     }
 }
 
