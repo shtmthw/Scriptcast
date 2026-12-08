@@ -495,7 +495,17 @@ Built in the same session as Phase 5, after the owner made the end-of-phase hand
   - `SCRIPTCAST_FROM_SOURCE=1 SCRIPTCAST_REF=Development` downloads, builds and installs.
 - CI, Ubuntu: the release path and uninstall pass.
 - CI, macOS `/bin/bash` 3.2.57: the release path (download, checksum, install into a temp Applications folder, link, `--selftest` of the installed app) and uninstall pass.
-- The draft release run is recorded in the handoff.
+- Draft release, triggered by a Development push with `[draft release]` (CI run on `f6dfe2a`): every job green. Draft `v0.1.0` (not published, no tag pushed) holds the expected files and sizes:
+  - `Scriptcast-macos.zip` (6.8 MB)
+  - `scriptcast-darwin-universal.tar.gz` (6.2 MB)
+  - `scriptcast-linux-amd64.tar.gz` (3.1 MB)
+  - `scriptcast-linux-arm64.tar.gz` (2.9 MB)
+  - `SHA256SUMS`
+- Downloaded here, `sha256sum -c SHA256SUMS` passes for all four. The installer installs the amd64 build from them (served locally, since drafts need a login), and `scriptcast v0.1.0` runs a dry run.
+- It reports `google_client: none` because the repository secrets `SCRIPTCAST_GOOGLE_CLIENT_ID/SECRET` are not set yet (owner).
+- Two release-path bugs found and fixed:
+  1. The installer treated any failed `SHA256SUMS` download as "no release" and built from source (CI's test server was not ready yet). Now only HTTP 404 falls back; anything else stops with a clear message.
+  2. `mkdir assets` in the checksum job clashed with the repository's `assets/` folder.
 - Not run (owner): tagging `v0.1.0` (a public release), and the one-liner from `main` on a fresh macOS user account and on Arch. The one-liner URL points at `main`, which does not have these files until Development is merged.
 
 **Assumptions**
