@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -449,5 +451,99 @@ func TestHelpListsClients(t *testing.T) {
 	_, out, _ := h.run("", "help")
 	if !strings.Contains(out, "scriptcast clients [--json]") || !strings.Contains(out, "scriptcast run --client NAME") {
 		t.Errorf("help:\n%s", out)
+	}
+}
+
+// bugs.txt item 1, the local half: different titles can still save to one
+// local MP3 (SafeFileName turns "/" and ":" into "-"), and a Mac's default
+// disk ignores case. The later script fails at parse, before any credits.
+func TestRunDuplicateLocalMP3(t *testing.T) {
+	w := newWorld(t, nil)
+	a := w.script("a.txt", "title: Ep 5/1\nvoice: Rachel\n---\nFirst take.\n")
+	b := w.script("b.txt", "title: Ep 5:1\nvoice: Rachel\n---\nSecond take.\n")
+	code, out, errOut := w.h.run("", "run", "--json", "--client", "Acme Media", a, b)
+	if code != 1 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	evs := runEvents(t, out)
+	errs := errorsOf(evs)
+	want := `Another script in this run saves its voiceover to the same local file, "Ep 5-1.mp3", so the later one would replace the earlier one's MP3. Change one title: line, or run them separately.`
+	if len(errs) != 1 || *errs[0].Job != 1 || errs[0].Step != "parse" || errs[0].Message != want {
+		t.Fatalf("errors %+v", errs)
+	}
+	if calls := w.eleven.Calls(); len(calls) != 1 || !strings.Contains(calls[0].Text, "First take") {
+		t.Errorf("TTS calls %+v", calls)
+	}
+	if res := results(evs); res[0] == nil || !res[0].OK || res[1] != nil {
+		t.Errorf("results %+v", res)
+	}
+
+	// Case differs only in the file name: one file on a Mac. A dry run
+	// (the apps' Check) catches it, with one path relative and one not.
+	w.script("c.txt", "title: Ep/6\nvoice: Rachel\n---\nC.\n")
+	d := w.script("d.txt", "title: ep-6\nvoice: Rachel\n---\nD.\n")
+	t.Chdir(w.dir)
+	code, out, _ = w.h.run("", "run", "--json", "--dry-run", "--client", "Acme Media", "c.txt", d)
+	if errs := errorsOf(runEvents(t, out)); code != 1 || len(errs) != 1 || *errs[0].Job != 1 || !strings.Contains(errs[0].Message, `"ep-6.mp3"`) {
+		t.Errorf("case: exit %d, errors %+v", code, errs)
+	}
+
+	// Scripts in different folders save next to themselves: no clash.
+	other := filepath.Join(w.dir, "other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e := filepath.Join(other, "e.txt")
+	if err := os.WriteFile(e, []byte("title: Ep 5:1\nvoice: Rachel\n---\nE.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := w.h.run("", "run", "--json", "--dry-run", "--client", "Acme Media", a, e); code != 0 {
+		t.Errorf("different folders: exit %d\n%s", code, out)
+	}
+	// Without a local copy there is nothing to clash.
+	w.h.updateConfig(func(c *config.Config) { c.SaveLocalCopy = false })
+	if code, out, _ := w.h.run("", "run", "--json", "--dry-run", "--client", "Acme Media", a, b); code != 0 {
+		t.Errorf("no local copy: exit %d\n%s", code, out)
+	}
+}
+
+// bugs.txt item 2: a title or file name holding U+0085 (NEXT LINE, from a
+// badly converted Windows document) must not split an event in two for a
+// reader that splits lines the way Swift's bytes.lines or Python's
+// str.splitlines do. Before the fix the script vanished from the apps.
+func TestRunNextLineCharacterStaysInOneEvent(t *testing.T) {
+	w := newWorld(t, nil)
+	file := w.script("Ep\u00855.txt", "title: Ep\u00855 Hindi\nvoice: Rachel\n---\nText.\n")
+	missing := filepath.Join(w.dir, "Gone\u0085.txt")
+	code, out, errOut := w.h.run("", "run", "--json", "--client", "Acme Media", file, missing)
+	if code != 1 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	if strings.Contains(out, "\u0085") || strings.Contains(out, " ") || strings.Contains(out, " ") {
+		t.Errorf("a raw line separator in the output:\n%q", out)
+	}
+	var evs []runEvent
+	for _, line := range strings.FieldsFunc(out, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\v' || r == '\f' || r == 0x1c || r == 0x1d || r == 0x1e || r == 0x85 || r == 0x2028 || r == 0x2029
+	}) {
+		var e runEvent
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("a broken line %q: %v", line, err)
+		}
+		evs = append(evs, e)
+	}
+	res := results(evs)
+	if res[0] == nil || !res[0].OK || res[0].Title != "Ep\u00855 Hindi" || res[0].File != file {
+		t.Errorf("result %+v", res[0])
+	}
+	if got := stepStates(evs, 0); !slices.Contains(got, "drive:done") {
+		t.Errorf("job 0 steps %q", got)
+	}
+	errs := errorsOf(evs)
+	if len(errs) != 1 || *errs[0].Job != 1 || errs[0].Step != "parse" || !strings.Contains(errs[0].Message, "Gone\u0085.txt") {
+		t.Errorf("errors %+v", errs)
+	}
+	if last := evs[len(evs)-1]; last.Type != "done" {
+		t.Errorf("last event %+v", last)
 	}
 }

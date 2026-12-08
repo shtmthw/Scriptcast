@@ -62,7 +62,7 @@ email: editor@example.com, owner@example.com
 Script body starts here...
 ```
 
-See [examples/Sample Episode.txt](examples/Sample%20Episode.txt). Long scripts are split automatically. Running the same title again for the same client updates the files in its Drive folder instead of making a new one. Two scripts with the same title in one run are refused (the second would replace the first's files), so change one `title:` line or run them separately.
+See [examples/Sample Episode.txt](examples/Sample%20Episode.txt). Long scripts are split automatically. Running the same title again for the same client updates the files in its Drive folder instead of making a new one. Two scripts with the same title in one run are refused (the second would replace the first's files), so change one `title:` line or run them separately. The same goes for two titles that would save to the same local MP3, such as `Ep 5/1` and `Ep 5:1` (both `Ep 5-1.mp3`, since `/` and `:` can't be in file names).
 
 ## Command line
 

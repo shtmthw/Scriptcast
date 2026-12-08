@@ -16,7 +16,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton  # noqa: E402
 
 import scriptcast_gui as gui  # noqa: E402
 
@@ -59,6 +59,14 @@ FAKE_CORE = textwrap.dedent(r'''
             {"name": "Globex", "id": "C3", "url": "https://drive.google.com/drive/folders/C3"}]}})
         out({"type": "done", "ok": True})
     elif cmd == "auth":
+        if os.environ.get("FAKE_CORE_SLOW") and "--logout" not in args:
+            def term(*_):
+                out({"type": "error", "message": "Cancelled"})
+                out({"type": "done", "ok": False})
+                sys.exit(1)
+            signal.signal(signal.SIGTERM, term)
+            out({"type": "auth_url", "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=x"})
+            time.sleep(30)
         if "--logout" in args:
             out({"type": "result", "data": {"connected": False, "was_connected": True, "revoked": True}})
         else:
@@ -76,6 +84,26 @@ FAKE_CORE = textwrap.dedent(r'''
                  "characters": 120, "requests": 1, "mp3_path": p[:-4] + ".mp3", "warnings": []}})
         out({"type": "done", "ok": True})
     elif cmd == "run":
+        mode = os.environ.get("FAKE_CORE_RUN", "")
+        if mode == "killed":
+            out({"type": "step", "job": 0, "step": "parse", "state": "running"})
+            os.kill(os.getpid(), signal.SIGKILL)
+        if mode == "early-term":  # SIGTERM kills it before it can report
+            out({"type": "step", "job": 0, "step": "tts", "state": "running", "message": "Request 1 of 1", "progress": 0})
+            time.sleep(30)
+        if mode == "crash":
+            print("panic: something broke", file=sys.stderr, flush=True)
+            sys.exit(2)
+        if mode == "batch":
+            def result(job, title):
+                out({"type": "result", "job": job, "data": {"file": "/tmp/%s.txt" % title, "title": title, "ok": True,
+                     "model": "m", "characters": 1, "requests": 1, "deliveries": []}})
+            result(0, "First")
+            while not os.path.exists(os.environ["FAKE_CORE_GO"]):
+                time.sleep(0.02)
+            result(1, "Second")
+            out({"type": "done", "ok": True})
+            sys.exit(0)
         if os.environ.get("FAKE_CORE_SLOW"):
             def term(*_):
                 out({"type": "error", "job": 0, "step": "tts", "message": "Cancelled"})
@@ -128,7 +156,7 @@ class GUITest(unittest.TestCase):
         self.log = os.path.join(self.dir, "calls.jsonl")
         os.environ["SCRIPTCAST_CORE"] = core
         os.environ["FAKE_CORE_LOG"] = self.log
-        for k in ("FAKE_CORE_SLOW", "FAKE_CORE_GOOGLE", "FAKE_CORE_CLIENTS_FAIL"):
+        for k in ("FAKE_CORE_SLOW", "FAKE_CORE_GOOGLE", "FAKE_CORE_CLIENTS_FAIL", "FAKE_CORE_RUN", "FAKE_CORE_GO"):
             os.environ.pop(k, None)
         os.environ["XDG_STATE_HOME"] = os.path.join(self.dir, "state")
         self.win = gui.MainWindow()
@@ -246,6 +274,139 @@ class GUITest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=5))
         self.assertLess(time.time() - start, 2.5)
         self.assertEqual(self.win.errors_lay.count(), 1)
+
+    def ready(self, *names):
+        """The window with scripts (default one.txt) and a client."""
+        names = names or ("one.txt",)
+        for n in names:
+            self.win.add_files([self.script(n)])
+        self.assertTrue(wait_until(lambda: len(self.win.previews) == len(names)))
+        self.win.client.setEditText("Acme Media")
+
+    def error_texts(self):
+        texts = []
+        for i in range(self.win.errors_lay.count()):
+            # The message is the label that wraps (the other is the icon).
+            texts += [lab.text() for lab in self.win.errors_lay.itemAt(i).widget().findChildren(QLabel) if lab.wordWrap()]
+        return texts
+
+    # bugs.txt item 3: a core that fails outside its own error handling used
+    # to leave blank steps and nothing but a line in the collapsed log.
+    def test_a_killed_core_is_reported(self):
+        os.environ["FAKE_CORE_RUN"] = "killed"
+        self.ready()
+        self.win.run()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None))
+        self.assertTrue(any("stopped unexpectedly" in t for t in self.error_texts()), self.error_texts())
+        self.assertEqual(self.win.steps["parse"].state, "failed")
+        self.assertTrue(self.win.run_btn.isVisibleTo(self.win))
+
+    def test_a_crash_is_reported_with_its_trace_in_the_log(self):
+        os.environ["FAKE_CORE_RUN"] = "crash"
+        self.ready()
+        self.win.run()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None))
+        texts = self.error_texts()
+        self.assertTrue(any("stopped before it finished (exit code 2)" in t and "panic: something broke" in t for t in texts), texts)
+        self.assertIn("core: panic: something broke", self.win.log.toPlainText())
+
+    def test_a_missing_core_is_reported(self):
+        self.ready()
+        find_core = gui.find_core
+        gui.find_core = lambda: None
+        try:
+            self.win.run()
+            self.assertTrue(wait_until(lambda: self.win.run_core is None))
+            self.assertTrue(any("core was not found" in t for t in self.error_texts()), self.error_texts())
+            n = self.win.errors_lay.count()
+            self.win.add_files([self.script("two.txt")])  # Open…
+            self.assertTrue(wait_until(lambda: self.win.errors_lay.count() == n + 1))
+            self.assertEqual(len(self.win.previews), 1)
+            self.win.refresh()
+            self.assertTrue(wait_until(lambda: "core was not found" in self.win.banner.text()))
+            self.assertTrue(self.win.banner.isVisibleTo(self.win))
+        finally:
+            gui.find_core = find_core
+
+    def test_cancel_before_the_core_can_report_says_cancelled(self):
+        os.environ["FAKE_CORE_RUN"] = "early-term"
+        self.ready()
+        self.win.run()
+        self.assertTrue(wait_until(lambda: "Request 1 of 1" in self.win.steps["tts"].detail.text()))
+        self.win.cancel()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=5))
+        self.assertEqual(self.error_texts(), ["Cancelled."])
+        self.assertEqual(self.win.steps["tts"].state, "failed")
+
+    # Each result shows as its script finishes (as in the macOS app).
+    def test_batch_results_show_as_each_script_finishes(self):
+        go = os.path.join(self.dir, "go")
+        os.environ["FAKE_CORE_RUN"] = "batch"
+        os.environ["FAKE_CORE_GO"] = go
+        self.ready()
+        self.win.run()
+        self.assertTrue(wait_until(lambda: self.win.results_lay.count() == 1))
+        self.assertIsNotNone(self.win.run_core)
+        open(go, "w").close()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None))
+        titles = [self.win.results_lay.itemAt(i).widget().title() for i in range(self.win.results_lay.count())]
+        self.assertEqual(titles, ["First", "Second"])
+        self.assertEqual(self.error_texts(), [])
+
+    # Smaller issue: Open… (button and File menu) and drops add nothing
+    # during a run, since the list is the run's job list.
+    def test_open_and_drops_are_off_during_a_run(self):
+        os.environ["FAKE_CORE_SLOW"] = "1"
+        self.ready()
+        self.assertTrue(self.win.open_action.isEnabled())
+        self.win.run()
+        self.assertTrue(wait_until(lambda: "Request 1 of 1" in self.win.steps["tts"].detail.text()))
+        for w in (self.win.open_action, self.win.open_btn, self.win.list):
+            self.assertFalse(w.isEnabled(), w)
+        parses = len([c for c in self.calls() if c["args"][:1] == ["parse"]])
+        self.win.add_files([self.script("two.txt")])
+        self.win.list.dropped.emit([self.script("three.txt")])
+        self.win.clear_scripts()
+        wait_until(lambda: False, timeout=0.3)
+        self.assertEqual(len([c for c in self.calls() if c["args"][:1] == ["parse"]]), parses)
+        self.assertEqual(len(self.win.previews), 1)
+        self.win.cancel()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=5))
+        self.assertTrue(self.win.open_action.isEnabled())
+
+    # bugs.txt item 4: however the app quits, a running core is stopped, so
+    # it does not finish a paid voiceover nobody will see.
+    def test_quitting_stops_a_run(self):
+        os.environ["FAKE_CORE_SLOW"] = "1"
+        self.ready()
+        self.win.run()
+        self.assertTrue(wait_until(lambda: "Request 1 of 1" in self.win.steps["tts"].detail.text()))
+        start = time.time()
+        self.app.aboutToQuit.emit()
+        self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=5))
+        self.assertLess(time.time() - start, 4)
+        self.assertIn("Cancelled", self.error_texts())
+
+    def test_closing_the_window_stops_a_run_and_a_settings_action(self):
+        os.environ["FAKE_CORE_SLOW"] = "1"
+        self.ready()
+        self.win.run()
+        self.assertTrue(wait_until(lambda: "Request 1 of 1" in self.win.steps["tts"].detail.text()))
+        self.win.open_settings(0)
+        s = self.win.settings
+        s.connect_google()
+        self.assertTrue(wait_until(lambda: "accounts.google.com" in s.auth_link.text()))
+        question = gui.QMessageBox.question
+        gui.QMessageBox.question = lambda *a, **k: QMessageBox.Yes
+        try:
+            start = time.time()
+            self.win.close()
+            self.assertLess(time.time() - start, 4)
+        finally:
+            gui.QMessageBox.question = question
+        self.assertIsNone(self.win.run_core)
+        self.assertTrue(wait_until(lambda: s.busy_core is None, timeout=5))
+        self.assertEqual(s.notice.text(), "Cancelled")
 
     def test_secrets_go_on_stdin_only(self):
         self.win.open_settings(0)
@@ -533,6 +694,32 @@ class ClientNameTest(unittest.TestCase):
         self.assertEqual([c["id"] for c in gui.client_suggestions(clients)], ["C1", "C3"])
 
 
+class CoreResultTest(unittest.TestCase):
+    def test_unreported_failure(self):
+        R = gui.CoreResult
+        reported = [{"type": "error", "message": "x"}, {"type": "done", "ok": False}]
+        self.assertIsNone(R(1, reported, "").unreported_failure())
+        self.assertIsNone(R(0, [{"type": "done", "ok": True}], "").unreported_failure())
+        self.assertEqual(R(127, [], "The scriptcast core was not found").unreported_failure(), "The scriptcast core was not found")
+        self.assertEqual(R(126, [], "Cannot start the Scriptcast core: x").unreported_failure(), "Cannot start the Scriptcast core: x")
+        self.assertIn("crashed or was killed", R(1, reported, "", crashed=True).unreported_failure())
+        self.assertEqual(R(1, [], "", crashed=True, cancelled=True).unreported_failure(), "Cancelled.")
+        self.assertEqual(R(1, [{"type": "step"}], "", cancelled=True).unreported_failure(), "Cancelled.")
+        msg = R(2, [{"type": "step"}], "panic: x\n" + "goroutine 1\n" * 200).unreported_failure()
+        self.assertTrue(msg.startswith("The Scriptcast core stopped before it finished (exit code 2). panic: x"), msg)
+        self.assertLess(len(msg), 800)
+        self.assertEqual(R(0, [], "").unreported_failure(), "The Scriptcast core stopped before it finished (exit code 0).")
+        self.assertFalse(R(0, [], "", crashed=True).ok)
+
+    def test_connected_message(self):
+        def r(data):
+            return gui.CoreResult(0, [{"type": "result", "data": data}, {"type": "done", "ok": True}], "")
+        self.assertEqual(gui.connected_message(r({"email": "editor@example.com", "name": "Editor"})), "Connected as editor@example.com.")
+        self.assertEqual(gui.connected_message(r({"email": "", "name": "Editor Name"})), "Connected as Editor Name.")
+        self.assertEqual(gui.connected_message(r({"email": " ", "name": ""})), "Connected.")
+        self.assertEqual(gui.connected_message(r({})), "Connected.")
+
+
 class RealCoreTest(unittest.TestCase):
     """The GUI against the real Go core, for the commands that need no
     account or network. Set SCRIPTCAST_REAL_CORE to a built core."""
@@ -590,6 +777,24 @@ class RealCoreTest(unittest.TestCase):
             results = [e["data"] for e in evs if e.get("type") == "result"]
             core = None if refused else (results[0]["client"] if results else "exit %d" % p.returncode)
             self.assertEqual(gui.check_client_name(name)[0] or None, core, repr(name))
+
+    def test_a_title_with_next_line_arrives_whole(self):
+        # bugs.txt item 2: U+0085 (NEXT LINE) in a title and a file name. The
+        # core now escapes it, so even str.splitlines keeps one event a line.
+        p = os.path.join(self.dir, "Ep\u00855.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("title: Ep\u00855 Hindi\nvoice: Rachel\n---\nText.\n")
+        out = subprocess.run([os.environ["SCRIPTCAST_CORE"], "parse", "--json", "--", p], capture_output=True, timeout=30).stdout.decode("utf-8")
+        self.assertNotIn("\u0085", out)
+        self.assertEqual([json.loads(line)["type"] for line in out.splitlines() if line.strip()], ["result", "done"])
+        self.win.add_files([p])
+        self.assertTrue(wait_until(lambda: len(self.win.previews) == 1, timeout=30))
+        self.assertEqual(self.win.previews[0]["title"], "Ep\u00855 Hindi")
+        self.win.client.setEditText("Self Test")
+        self.win.run(dry=True)
+        self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=30))
+        self.assertEqual(self.win.results_lay.count(), 1)
+        self.assertEqual(self.win.errors_lay.count(), 0)
 
     def test_clients_without_google(self):
         self.win.refresh_clients()

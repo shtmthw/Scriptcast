@@ -150,6 +150,24 @@ func jsonEscape(s string) []byte {
 	return b[1 : len(b)-1]
 }
 
+// rawNEL is U+0085 (NEXT LINE) in UTF-8, and escapedNEL its JSON escape.
+var (
+	rawNEL     = []byte("\u0085")
+	escapedNEL = []byte(`\u0085`)
+)
+
+// oneLine makes an encoded event safe for any line splitter: encoding/json
+// already escapes every other character that a reader may take for a line
+// break (control characters, U+2028, U+2029) but leaves U+0085 as it is,
+// and Swift's bytes.lines and Python's str.splitlines split there, so one
+// event became two broken halves. 0xC2 0x85 can only be U+0085, because
+// 0xC2 never continues another character, and encoding/json writes valid
+// UTF-8, so the bytes only ever appear inside a string, where \u0085 means
+// the same thing.
+func oneLine(b []byte) []byte {
+	return bytes.ReplaceAll(b, rawNEL, escapedNEL)
+}
+
 // Emit writes one event.
 func (e *Emitter) Emit(ev Event) {
 	e.mu.Lock()
@@ -162,7 +180,7 @@ func (e *Emitter) Emit(ev Event) {
 			buf.Reset()
 			_ = enc.Encode(Event{Type: TypeError, Job: ev.Job, Step: ev.Step, Message: "internal error: cannot encode a " + ev.Type + " event: " + err.Error()})
 		}
-		_, _ = e.out.Write(e.redactJSON(buf.Bytes()))
+		_, _ = e.out.Write(oneLine(e.redactJSON(buf.Bytes())))
 		return
 	}
 	if ev.Type == TypeResult || ev.Type == TypeDone {

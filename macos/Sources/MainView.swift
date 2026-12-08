@@ -11,6 +11,9 @@ struct MainView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if let problem = state.coreProblem {
+                    Banner(text: problem)
+                }
                 if let w = state.status?.secretsWarning, !w.isEmpty {
                     Banner(text: w + ". " + (state.status?.secretsDetail ?? ""))
                 }
@@ -55,8 +58,10 @@ struct MainView: View {
             HStack {
                 Text("Scripts").font(.headline)
                 Spacer()
+                // The list is the run's job list: it can't change mid-run.
                 Button("Open…") { showImporter = true }
                     .keyboardShortcut("o")
+                    .disabled(state.running)
                 if !state.scripts.isEmpty {
                     Button("Clear") { state.clearScripts() }
                         .disabled(state.running)
@@ -84,10 +89,11 @@ struct MainView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
+            guard !state.running else { return false }
             let txt = urls.filter { $0.pathExtension.lowercased() == "txt" }
             Task { await state.addFiles(txt) }
             return !txt.isEmpty
-        } isTargeted: { dropTargeted = $0 }
+        } isTargeted: { dropTargeted = $0 && !state.running }
     }
 
     // Client: every script in the run is filed under this client's folder.

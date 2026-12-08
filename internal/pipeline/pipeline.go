@@ -101,6 +101,7 @@ type Runner struct {
 	clientErr   error
 	clientDone  bool
 	titles      []string // titles seen so far in this run, trimmed
+	mp3Paths    []string // local MP3 paths claimed so far in this run, absolute
 }
 
 // Result is the data of a job's result event. It extends the contract's
@@ -334,6 +335,11 @@ func (r *Runner) parse(ctx context.Context, j *job) error {
 	if err := r.claimTitle(s.Title); err != nil {
 		return err
 	}
+	if r.SaveLocal() {
+		if err := r.claimLocalMP3(LocalMP3Path(j.file, s.Title)); err != nil {
+			return err
+		}
+	}
 
 	wa, em := s.WhatsApp, s.Email
 	if r.Options.WhatsAppSet {
@@ -450,6 +456,26 @@ func (r *Runner) claimTitle(title string) error {
 		}
 	}
 	r.titles = append(r.titles, title)
+	return nil
+}
+
+// claimLocalMP3 refuses a local MP3 file already claimed by an earlier
+// script of this run. Different titles can still share one: SafeFileName
+// turns "/", "\" and ":" into "-" and cuts at 200 bytes, so "Ep 5/1" and
+// "Ep 5:1" are both "Ep 5-1.mp3". Paths are compared ignoring case, because
+// a Mac's default disk does: there "Ep-5.mp3" and "ep-5.mp3" are one file.
+// (APFS also ignores Unicode normalisation; the standard library has no NFC,
+// so names that differ only that way are not caught.)
+func (r *Runner) claimLocalMP3(path string) error {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	for _, p := range r.mp3Paths {
+		if strings.EqualFold(p, path) {
+			return fail("", fmt.Sprintf("Another script in this run saves its voiceover to the same local file, %q, so the later one would replace the earlier one's MP3. Change one title: line, or run them separately.", filepath.Base(path)))
+		}
+	}
+	r.mp3Paths = append(r.mp3Paths, path)
 	return nil
 }
 

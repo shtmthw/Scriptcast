@@ -203,3 +203,55 @@ func TestUnencodableDataBecomesErrorEvent(t *testing.T) {
 		t.Errorf("type = %q, want error", ev.Type)
 	}
 }
+
+// bugs.txt item 2: an event must stay one line for every line splitter the
+// apps (or anyone) might use. Swift's bytes.lines and Python's
+// str.splitlines also split at U+0085, U+2028, U+2029 and the C0 separators;
+// encoding/json escaped all of those but U+0085.
+func TestEveryEventIsOneLineForAnySplitter(t *testing.T) {
+	breakers := []string{"\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", " ", " "}
+	var nasty strings.Builder
+	for _, b := range breakers {
+		nasty.WriteString("Ep" + b + "5 ")
+	}
+	text := nasty.String() + "…" // a real ellipsis stays as it is
+	secret := "sk_live\u0085secret"
+
+	var out bytes.Buffer
+	e := New(&out, &bytes.Buffer{}, true)
+	e.AddSecret(secret)
+	e.Emit(Event{Type: TypeError, Job: Int(0), Step: StepParse, Message: text + " key " + secret})
+	e.Result(map[string]any{"title": text, "file": "/tmp/Ep\u00855.txt"}, nil)
+	e.Warn(text)
+
+	raw := out.String()
+	for _, b := range breakers[1:] { // the final "\n" of each line is allowed
+		if strings.Contains(raw, b) {
+			t.Errorf("raw output holds %q: %q", b, raw)
+		}
+	}
+	if strings.Contains(raw, secret) || strings.Contains(raw, "secret") {
+		t.Errorf("secret leaked: %q", raw)
+	}
+	if !strings.Contains(raw, `\u0085`) || !strings.Contains(raw, "…") {
+		t.Errorf("want \\u0085 escaped and the ellipsis kept: %q", raw)
+	}
+	// Splitting on every line break Python's splitlines knows gives
+	// exactly the three events, each decoding back to the same text.
+	lines := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\v' || r == '\f' || r == 0x1c || r == 0x1d || r == 0x1e || r == 0x85 || r == 0x2028 || r == 0x2029
+	})
+	if len(lines) != 3 {
+		t.Fatalf("%d lines, want 3: %q", len(lines), raw)
+	}
+	var ev Event
+	if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil || ev.Message != text+" key [redacted]" {
+		t.Errorf("error event: %v, message %q", err, ev.Message)
+	}
+	var res struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &res); err != nil || res.Data["title"] != text || res.Data["file"] != "/tmp/Ep\u00855.txt" {
+		t.Errorf("result event: %v, data %q", err, res.Data)
+	}
+}

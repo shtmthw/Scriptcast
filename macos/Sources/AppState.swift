@@ -195,6 +195,9 @@ final class AppState: ObservableObject {
     @Published var errors: [RunError] = []
     @Published var log: [String] = []
     @Published var authURL: String?
+    /// Set when the core cannot run at all (missing from the app, cannot
+    /// start, or killed): a banner says so, since every action would fail.
+    @Published var coreProblem: String?
 
     // Settings.
     @Published var status: StatusData?
@@ -213,6 +216,28 @@ final class AppState: ObservableObject {
     private var actionCore: Core?
     /// Demo data for screenshots: no core is run.
     var demo = false
+    private var terminateObserver: NSObjectProtocol?
+
+    init() {
+        // Quitting mid-run must stop the core. Nothing else would: it is a
+        // separate process, so it finished the ElevenLabs request (credits
+        // spent) and then died on its next output write, before uploading,
+        // leaving only the local MP3.
+        terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.stopCores()
+            }
+        }
+    }
+
+    /// Stops the run and any Settings action: SIGTERM, which the core turns
+    /// into a clean cancel (an ElevenLabs request in flight is dropped, and
+    /// nothing after it starts). The app calls this when it quits.
+    func stopCores() {
+        runCore?.cancel()
+        actionCore?.cancel()
+    }
 
     // MARK: Refresh
 
@@ -280,8 +305,11 @@ final class AppState: ObservableObject {
         let out = await Core().run(["status", "--json"])
         if let s = out.result(StatusData.self) {
             status = s
+            coreProblem = nil
         } else {
             appendLog("Could not read the status: \(out.failureMessage)")
+            coreProblem = out.unreportedFailure
+            logStderr(out)
         }
     }
 
@@ -318,25 +346,36 @@ final class AppState: ObservableObject {
 
     // MARK: Scripts
 
+    /// Adds scripts from Open… or a drop. Not during a run: the list is the
+    /// run's job list (Open… and the drop zone are disabled then too).
     func addFiles(_ urls: [URL]) async {
+        guard !running else { return }
         let paths = urls.filter { $0.isFileURL }.map { $0.path }
             .filter { p in !scripts.contains { $0.preview.file == p } }
         guard !paths.isEmpty else { return }
         let out = await Core().run(["parse", "--json", "--"] + paths)
         let previews = out.results(Preview.self)
+            .filter { p in !scripts.contains { $0.preview.file == p.file } }
         scripts.append(contentsOf: previews.map { ScriptItem(preview: $0) })
         for e in out.events where e.type == "error" {
             errors.append(RunError(job: nil, step: "parse", code: e.code, message: e.message ?? "Cannot read a script"))
+        }
+        if let why = out.unreportedFailure {
+            errors.append(RunError(job: nil, step: "parse", code: nil, message: why))
+            appendLog("Error: \(why)")
+            logStderr(out)
         }
         prefillRecipients()
     }
 
     func remove(_ item: ScriptItem) {
+        guard !running else { return }
         scripts.removeAll { $0.id == item.id }
         prefillRecipients()
     }
 
     func clearScripts() {
+        guard !running else { return }
         scripts = []
         prefillRecipients()
     }
@@ -392,11 +431,19 @@ final class AppState: ObservableObject {
         let core = Core()
         runCore = core
         Task {
-            let out = await core.run(args) { [weak self] ev in self?.handleRunEvent(ev) }
-            for r in out.results(RunResult.self) {
-                self.results.append(r)
-            }
-            if out.exitCode == 2, self.errors.isEmpty {
+            // Results are shown as each script finishes (handleRunEvent), so
+            // the first link can be copied while the rest of a batch runs.
+            let out = await core.run(args) { [weak self] ev, line in self?.handleRunEvent(ev, line: line) }
+            if let why = out.unreportedFailure {
+                // The core is missing, could not start, was killed or
+                // crashed: it reported nothing, so say so here.
+                for i in self.steps.indices where self.steps[i].state == "running" {
+                    self.steps[i].state = "failed"
+                }
+                self.errors.append(RunError(job: nil, step: nil, code: nil, message: why))
+                self.appendLog("Error: \(why)")
+                self.logStderr(out)
+            } else if !out.ok, self.errors.isEmpty {
                 self.errors.append(RunError(job: nil, step: nil, code: out.error?.code, message: out.failureMessage))
             }
             self.running = false
@@ -413,7 +460,7 @@ final class AppState: ObservableObject {
         appendLog("Cancelling…")
     }
 
-    private func handleRunEvent(_ ev: CoreEvent) {
+    private func handleRunEvent(_ ev: CoreEvent, line: Data) {
         switch ev.type {
         case "step":
             guard let name = ev.step, let step = Step(rawValue: name) else { return }
@@ -433,10 +480,25 @@ final class AppState: ObservableObject {
             appendLog("Warning: \(ev.message ?? "")", job: ev.job)
         case "log":
             appendLog(ev.message ?? "", job: ev.job)
+        case "result":
+            if let r = Core.result(RunResult.self, from: line) {
+                results.append(r)
+            }
         case "auth_url":
             authURL = ev.url
         default:
             break
+        }
+    }
+
+    /// Puts what the core wrote on stderr into the log (a crash's trace).
+    private func logStderr(_ out: CoreOutput) {
+        let lines = out.stderr.split(separator: "\n", omittingEmptySubsequences: true)
+        for line in lines.prefix(40) {
+            appendLog("core: \(line)")
+        }
+        if lines.count > 40 {
+            appendLog("core: … \(lines.count - 40) more lines")
         }
     }
 
@@ -520,13 +582,16 @@ final class AppState: ObservableObject {
         var args = ["auth", "google", "--json"]
         if let u = clientJSON { args += ["--client-json", u.path] }
         let core = begin("Waiting for Google in the browser…")
-        let out = await core.run(args) { [weak self] ev in
+        let out = await core.run(args) { [weak self] ev, _ in
             if ev.type == "auth_url" { self?.authURL = ev.url }
         }
         if let a = out.result(AuthData.self) {
-            googleAccount = a.email ?? a.name ?? ""
+            // The core always sends "email", empty when Google gave none.
+            googleAccount = [a.email, a.name].compactMap { $0 }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
         }
-        finish(out, success: "Connected as \(googleAccount).")
+        finish(out, success: googleAccount.isEmpty ? "Connected." : "Connected as \(googleAccount).")
         authURL = nil
         await refreshStatus()
         await refreshConfig()

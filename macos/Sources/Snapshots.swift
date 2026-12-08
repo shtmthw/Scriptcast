@@ -166,6 +166,176 @@ enum SelfTest {
         check(!ClientName.same("Stra\u{df}e", "STRASSE"), "simple case folding only, as the core")
         check(!ClientName.same("\u{e9}", "e\u{301}"), "no Unicode normalisation, as the core")
         check(ClientName("   ") == .empty && ClientName("") == .empty, "an empty client name")
+
+        // bugs.txt item 2: U+0085 (NEXT LINE) in a title and a file name. It
+        // used to split the event in two, and the script vanished.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scriptcast-selftest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let nelTitle = "Ep\u{85}5 Hindi"
+        let nelFile = dir.appendingPathComponent("Ep\u{85}5.txt")
+        try? Data("title: \(nelTitle)\nvoice: Rachel\n---\nText.\n".utf8).write(to: nelFile)
+        let nelParse = await Core().run(["parse", "--json", "--", nelFile.path])
+        let nelGot = nelParse.results(Preview.self).first?.title
+        let nelParsed = nelGot.map { ClientName.identical($0, nelTitle) } ?? false
+        check(nelParsed && nelParse.finished, "parse: a title with U+0085 arrives whole: \(nelGot.map { String(reflecting: $0) } ?? "nothing")")
+        let nelRun = await Core().run(["run", "--json", "--dry-run", "--client=Self Test", "--", nelFile.path])
+        let nelResults = nelRun.results(RunResult.self)
+        let nelRan = nelResults.count == 1 && nelResults.first.map { ClientName.identical($0.title, nelTitle) } == true
+        check(nelRan && nelRun.finished && nelRun.unreportedFailure == nil, "run --dry-run: U+0085 in the title and file name, one result (exit \(nelRun.exitCode))")
+
+        for (ok, what) in await appChecks(dir: dir, file: file) {
+            check(ok, what)
+        }
         return failures.isEmpty ? 0 : 1
+    }
+
+    /// AppState against stand-ins for the core (shell scripts), for what the
+    /// real core can't be made to do: be missing, crash, be killed, or wait.
+    /// bugs.txt items 3 and 4, and the smaller issues.
+    static func appChecks(dir: URL, file: String) async -> [(Bool, String)] {
+        var out: [(Bool, String)] = []
+        defer { Core.testExecutable = nil }
+
+        func fake(_ name: String, _ body: String) -> URL {
+            let url = dir.appendingPathComponent(name)
+            try? Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: url)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url
+        }
+        func newState() -> AppState {
+            let s = AppState()
+            s.client = "Self Test"
+            s.scripts = [ScriptItem(preview: Preview(
+                file: file, title: "Self Test", hasHeader: true, voice: "", model: "", language: "", effectiveModel: "",
+                effectiveVoice: "", whatsapp: [], email: [], characters: 1, requests: 1, mp3Path: "", warnings: []))]
+            return s
+        }
+        func waitFor(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !condition() {
+                if Date() > deadline { return false }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return true
+        }
+        func messages(_ s: AppState) -> String {
+            s.errors.map { $0.message }.joined(separator: " | ")
+        }
+        func result(_ job: Int, _ title: String) -> String {
+            "{\"type\":\"result\",\"job\":\(job),\"data\":{\"file\":\"/tmp/\(title).txt\",\"title\":\"\(title)\",\"ok\":true,\"model\":\"m\",\"characters\":1,\"requests\":1,\"deliveries\":[]}}"
+        }
+
+        // Item 3: the core missing from the app. Run, Open… and the status
+        // all say so instead of showing nothing.
+        Core.testExecutable = dir.appendingPathComponent("no-such-core")
+        do {
+            let s = newState()
+            s.run(dryRun: true)
+            let ended = await waitFor(10) { !s.running }
+            let said = s.errors.contains { $0.message.contains("missing from the app") }
+            out.append((ended && said, "a run without the core says it is missing: \(messages(s))"))
+            s.errors = []
+            await s.addFiles([dir.appendingPathComponent("other.txt")])
+            let opened = s.errors.contains { $0.message.contains("missing from the app") }
+            out.append((opened && s.scripts.count == 1, "Open… without the core says it is missing: \(messages(s))"))
+            await s.refreshStatus()
+            out.append((s.coreProblem?.contains("missing from the app") == true, "a banner says the core is missing: \(s.coreProblem ?? "none")"))
+            // Smaller issue: Open… and drops add nothing during a run.
+            s.errors = []
+            s.running = true
+            await s.addFiles([dir.appendingPathComponent("during.txt")])
+            s.running = false
+            out.append((s.errors.isEmpty && s.scripts.count == 1, "Open… does nothing during a run"))
+        }
+
+        // Item 3: killed by a signal mid-run.
+        Core.testExecutable = fake("killed", """
+            echo '{"type":"step","job":0,"step":"parse","state":"running","message":"a.txt"}'
+            kill -9 $$
+            """)
+        do {
+            let s = newState()
+            s.run(dryRun: true)
+            let ended = await waitFor(10) { !s.running }
+            let parse = s.steps.first { $0.step == .parse }?.state ?? ""
+            let said = s.errors.contains { $0.message.contains("stopped unexpectedly") }
+            out.append((ended && said && parse == "failed", "a core killed mid-run is reported (parse \(parse)): \(messages(s))"))
+        }
+
+        // Item 3: a crash, gone before its final event.
+        Core.testExecutable = fake("crash", """
+            echo 'panic: something broke' >&2
+            exit 2
+            """)
+        do {
+            let s = newState()
+            s.run(dryRun: true)
+            let ended = await waitFor(10) { !s.running }
+            let said = s.errors.contains { $0.message.contains("stopped before it finished (exit code 2)") && $0.message.contains("panic: something broke") }
+            out.append((ended && said && s.log.contains("core: panic: something broke"), "a crash is reported, its trace in the log: \(messages(s))"))
+        }
+
+        // Smaller issue: in a batch, each result shows as its script
+        // finishes, not after the last one.
+        let go = dir.appendingPathComponent("go")
+        Core.testExecutable = fake("batch", """
+            echo '{"type":"step","job":0,"step":"parse","state":"running","message":"a.txt"}'
+            echo '\(result(0, "First"))'
+            while [ ! -f '\(go.path)' ]; do sleep 0.05; done
+            echo '\(result(1, "Second"))'
+            echo '{"type":"done","ok":true}'
+            """)
+        do {
+            let s = newState()
+            s.run(dryRun: true)
+            let first = await waitFor(10) { s.results.count == 1 }
+            out.append((first && s.running, "a batch shows the first result while the run goes on"))
+            FileManager.default.createFile(atPath: go.path, contents: Data())
+            let ended = await waitFor(10) { !s.running }
+            let titles = s.results.map { $0.title }
+            out.append((ended && titles == ["First", "Second"] && s.errors.isEmpty, "each result once, no error: \(titles), \(messages(s))"))
+        }
+
+        // Smaller issue: "Connected as ." when Google gives no email.
+        Core.testExecutable = fake("auth", """
+            echo '{"type":"result","data":{"connected":true,"email":"","name":"Editor Name","scope":"drive.file","client":"built_in"}}'
+            echo '{"type":"done","ok":true}'
+            """)
+        do {
+            let saved = UserDefaults.standard.string(forKey: "googleAccount")
+            let s = newState()
+            await s.connectGoogle()
+            out.append((s.googleAccount == "Editor Name", "no email from Google: the name instead (\(s.googleAccount))"))
+            if let saved = saved {
+                UserDefaults.standard.set(saved, forKey: "googleAccount")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "googleAccount")
+            }
+        }
+
+        // Item 4: quitting mid-run stops the core (SIGTERM), so it does not
+        // go on spending credits. Posted on the main thread, as AppKit does
+        // when the app quits, and with no object, so only observers of any
+        // sender (AppState's) get it; this is the last check.
+        let stopped = dir.appendingPathComponent("stopped")
+        Core.testExecutable = fake("slow", """
+            trap 'touch "\(stopped.path)"; kill $! 2>/dev/null; exit 1' TERM
+            echo '{"type":"step","job":0,"step":"tts","state":"running","message":"Request 1 of 1"}'
+            sleep 30 >/dev/null 2>&1 &
+            wait $!
+            """)
+        do {
+            let s = newState()
+            s.run(dryRun: true)
+            let up = await waitFor(10) { s.steps.first { $0.step == .tts }?.state == "running" }
+            NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+            let terminated = await waitFor(10) { FileManager.default.fileExists(atPath: stopped.path) }
+            let ended = await waitFor(10) { !s.running }
+            out.append((up && terminated && ended, "quitting the app stops a running core"))
+            out.append((s.errors.contains { $0.message == "Cancelled." }, "a run stopped by quitting says Cancelled: \(messages(s))"))
+        }
+        return out
     }
 }

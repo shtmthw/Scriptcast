@@ -24,22 +24,58 @@ private struct ResultEnvelope<T: Decodable>: Decodable {
 /// A finished core command: its exit code, every event, and the raw lines
 /// so results can be decoded into the right type.
 struct CoreOutput {
+    /// The exit code; 128 + the signal number when a signal killed the core.
     var exitCode: Int32 = 0
+    /// The signal that killed the core, or nil when it exited by itself.
+    var signal: Int32?
+    /// Whether Cancel (or quitting the app) asked the core to stop.
+    var cancelled = false
     var events: [CoreEvent] = []
     var lines: [Data] = []
     var stderr: String = ""
 
-    var ok: Bool { exitCode == 0 }
+    var ok: Bool { exitCode == 0 && signal == nil }
 
     /// The first error event, if any.
     var error: CoreEvent? { events.first { $0.type == "error" } }
 
+    /// Whether the core wrote its final `done` event (every --json command
+    /// does, whether it succeeded or not).
+    var finished: Bool { events.contains { $0.type == "done" } }
+
     /// A short message for a failed command.
     var failureMessage: String {
         if let e = error, let m = e.message, !m.isEmpty { return m }
-        let s = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !s.isEmpty { return s }
+        if let sig = signal { return "The Scriptcast core stopped unexpectedly (\(Core.signalName(sig)))." }
+        if let s = stderrSummary { return s }
         return "The Scriptcast core exited with code \(exitCode)"
+    }
+
+    /// Why a --json command failed without saying so in an error event, or
+    /// nil when the core reported its own outcome. The core may be missing
+    /// from the app (exit 127), unable to start (126), killed by a signal, or
+    /// gone before its final `done` event (a crash). Without this, a run
+    /// ended with blank steps and nothing but a line in the collapsed log.
+    var unreportedFailure: String? {
+        if finished && signal == nil { return nil }
+        if cancelled { return "Cancelled." }
+        if let sig = signal {
+            return "The Scriptcast core stopped unexpectedly (\(Core.signalName(sig))). Steps it had not finished did not run."
+        }
+        if events.isEmpty && (exitCode == 126 || exitCode == 127), let s = stderrSummary {
+            return s
+        }
+        var message = "The Scriptcast core stopped before it finished (exit code \(exitCode))."
+        if let s = stderrSummary { message += " " + s }
+        return message
+    }
+
+    /// stderr, trimmed and cut to a readable length (a Go crash prints a
+    /// long trace; its first line says what happened).
+    var stderrSummary: String? {
+        let s = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return nil }
+        return s.count > 600 ? String(s.prefix(600)) + "…" : s
     }
 
     /// The data of the first result event, decoded as T.
@@ -51,8 +87,8 @@ struct CoreOutput {
     func results<T: Decodable>(_ type: T.Type) -> [T] {
         var out: [T] = []
         for (i, e) in events.enumerated() where e.type == "result" {
-            if let v = try? Core.decoder.decode(ResultEnvelope<T>.self, from: lines[i]) {
-                out.append(v.data)
+            if let v = Core.result(T.self, from: lines[i]) {
+                out.append(v)
             }
         }
         return out
@@ -74,10 +110,17 @@ final class Core {
         return d
     }()
 
+    /// Set only by the self-test (--selftest), to run a stand-in for the
+    /// core. Nil in normal use.
+    static var testExecutable: URL?
+
     /// The core inside the app bundle (Contents/Helpers/scriptcast), else a
     /// development copy. It is not in Contents/MacOS: on a case-insensitive
     /// disk that name is the GUI's own executable.
     static func executableURL() -> URL? {
+        if let t = testExecutable {
+            return FileManager.default.isExecutableFile(atPath: t.path) ? t : nil
+        }
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/scriptcast")
         if FileManager.default.isExecutableFile(atPath: helper.path) {
             return helper
@@ -91,21 +134,39 @@ final class Core {
         return nil
     }
 
+    /// The data of one result event's line, decoded as T.
+    static func result<T: Decodable>(_ type: T.Type, from line: Data) -> T? {
+        try? decoder.decode(ResultEnvelope<T>.self, from: line).data
+    }
+
+    /// "Killed: 9", "Terminated: 15", …
+    static func signalName(_ sig: Int32) -> String {
+        if let name = strsignal(sig) {
+            return String(cString: name)
+        }
+        return "signal \(sig)"
+    }
+
     private var process: Process?
+    private var cancelRequested = false
     private let lock = NSLock()
 
     /// Stops the running command: SIGTERM, which the core turns into a
     /// clean cancel within 2 seconds.
     func cancel() {
-        if let p = currentProcess(), p.isRunning {
+        lock.lock()
+        cancelRequested = true
+        let p = process
+        lock.unlock()
+        if let p = p, p.isRunning {
             p.terminate()
         }
     }
 
-    private func currentProcess() -> Process? {
+    private var wasCancelled: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return process
+        return cancelRequested
     }
 
     private func setProcess(_ p: Process?) {
@@ -117,7 +178,7 @@ final class Core {
     /// Runs `scriptcast args...`. `stdin` (a secret) is written to the
     /// core's standard input, then closed; it never goes into arguments or
     /// the environment. `onEvent` is called on the main actor for each
-    /// event as it arrives.
+    /// event as it arrives, with its raw line (to decode a result's data).
     ///
     /// Nothing here waits on a thread. This used to end with waitUntilExit(),
     /// which sleeps in the current thread's run loop until the exit wakes it.
@@ -128,7 +189,7 @@ final class Core {
     /// one of the few shared worker threads (one per CPU) while waiting. Now
     /// the exit status comes from terminationHandler, and the pipes are read
     /// by dispatch callbacks as data arrives.
-    func run(_ args: [String], stdin: String? = nil, onEvent: (@MainActor (CoreEvent) -> Void)? = nil) async -> CoreOutput {
+    func run(_ args: [String], stdin: String? = nil, onEvent: (@MainActor (CoreEvent, Data) -> Void)? = nil) async -> CoreOutput {
         var output = CoreOutput()
         guard let url = Core.executableURL() else {
             output.exitCode = 127
@@ -146,8 +207,8 @@ final class Core {
         p.standardInput = input
 
         // Set up before run(), so neither the exit nor any output is missed.
-        let exited = Pending<Int32>()
-        p.terminationHandler = { exited.resolve($0.terminationStatus) }
+        let exited = Pending<CoreExit>()
+        p.terminationHandler = { exited.resolve(CoreExit(status: $0.terminationStatus, signaled: $0.terminationReason == .uncaughtSignal)) }
         let lines = Core.lines(of: out.fileHandleForReading)
         let errData = Core.readAll(err.fileHandleForReading)
 
@@ -161,6 +222,10 @@ final class Core {
             return output
         }
         setProcess(p)
+        // Cancel (or quitting the app) may have come while it started.
+        if wasCancelled, p.isRunning {
+            p.terminate()
+        }
 
         if let s = stdin {
             input.fileHandleForWriting.write(Data(s.utf8))
@@ -172,12 +237,19 @@ final class Core {
             output.events.append(ev)
             output.lines.append(line)
             if let onEvent = onEvent {
-                await onEvent(ev)
+                await onEvent(ev, line)
             }
         }
         let errBytes = await errData.value
         output.stderr = String(decoding: errBytes, as: UTF8.self)
-        output.exitCode = await exited.value
+        let ending = await exited.value
+        if ending.signaled {
+            output.signal = ending.status
+            output.exitCode = 128 + ending.status
+        } else {
+            output.exitCode = ending.status
+        }
+        output.cancelled = wasCancelled
         // The pipes' file handles must outlive their readers.
         withExtendedLifetime((out, err)) {}
         setProcess(nil)
@@ -212,6 +284,12 @@ final class Core {
         PipeReader.start(handle, onData: { buffer.data.append($0) }, onEnd: { result.resolve(buffer.data) })
         return result
     }
+}
+
+/// How the core ended: its exit status, or the signal that killed it.
+private struct CoreExit: Sendable {
+    let status: Int32
+    let signaled: Bool
 }
 
 /// Bytes gathered by one PipeReader; only its callbacks touch them.

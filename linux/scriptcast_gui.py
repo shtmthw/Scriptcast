@@ -150,14 +150,47 @@ def find_core():
 class CoreResult:
     """A finished core command."""
 
-    def __init__(self, code, events, stderr):
+    def __init__(self, code, events, stderr, crashed=False, cancelled=False):
         self.code = code
         self.events = events
         self.stderr = stderr
+        self.crashed = crashed  # killed by a signal (QProcess.CrashExit)
+        self.cancelled = cancelled  # Cancel (or quitting) asked it to stop
 
     @property
     def ok(self):
-        return self.code == 0
+        return self.code == 0 and not self.crashed
+
+    @property
+    def finished(self):
+        """Whether the core wrote its final done event (every --json command
+        does, whether it succeeded or not)."""
+        return any(e.get("type") == "done" for e in self.events)
+
+    def stderr_summary(self):
+        """stderr, trimmed and cut to a readable length (a Go crash prints a
+        long trace; its first line says what happened)."""
+        s = self.stderr.strip()
+        return s[:600] + "…" if len(s) > 600 else s
+
+    def unreported_failure(self):
+        """For a --json command: why it failed without saying so in an error
+        event, or None when the core reported its own outcome. The core may be
+        missing (exit 127), unable to start (126), killed, or gone before its
+        final done event (a crash). Without this, a run ended with blank steps
+        and the reason only in the collapsed log."""
+        if self.finished and not self.crashed:
+            return None
+        if self.cancelled:
+            return "Cancelled."
+        if self.crashed:
+            return "The Scriptcast core stopped unexpectedly (it crashed or was killed). Steps it had not finished did not run."
+        if not self.events and self.code in (126, 127) and self.stderr_summary():
+            return self.stderr_summary()
+        msg = "The Scriptcast core stopped before it finished (exit code %s)." % self.code
+        if self.stderr_summary():
+            msg += " " + self.stderr_summary()
+        return msg
 
     def results(self):
         return [e.get("data") for e in self.events if e.get("type") == "result"]
@@ -176,8 +209,10 @@ class CoreResult:
         e = self.error()
         if e and e.get("message"):
             return e["message"]
-        if self.stderr.strip():
-            return self.stderr.strip()
+        if self.crashed:
+            return "The Scriptcast core stopped unexpectedly (it crashed or was killed)."
+        if self.stderr_summary():
+            return self.stderr_summary()
         return "The Scriptcast core exited with code %s" % self.code
 
 
@@ -193,6 +228,7 @@ class Core(QObject):
         self.buf = b""
         self.events = []
         self.stderr = b""
+        self.cancelled = False
 
     def start(self, args, stdin=None):
         exe = find_core()
@@ -212,6 +248,7 @@ class Core(QObject):
         self.proc.closeWriteChannel()
 
     def cancel(self):
+        self.cancelled = True
         if self.proc and self.proc.state() != QProcess.NotRunning:
             self.proc.terminate()  # SIGTERM: the core cancels within 2 s
 
@@ -241,9 +278,11 @@ class Core(QObject):
         if self.buf:
             self._line(self.buf)
             self.buf = b""
-        if status != QProcess.NormalExit and code == 0:
+        crashed = status != QProcess.NormalExit
+        if crashed and code == 0:
             code = 1
-        self.finished.emit(CoreResult(code, self.events, self.stderr.decode("utf-8", "replace")))
+        self._read_err()
+        self.finished.emit(CoreResult(code, self.events, self.stderr.decode("utf-8", "replace"), crashed=crashed, cancelled=self.cancelled))
 
     def _error(self, err):
         if err == QProcess.FailedToStart:
@@ -318,6 +357,7 @@ class StepRow(QWidget):
         self.set("pending", "")
 
     def set(self, state, detail, progress=None):
+        self.state = state
         ic = themed_icon(self.ICONS.get(state, []))
         if ic.isNull():
             self.icon.setText(self.SYMBOLS.get(state, "○"))
@@ -433,6 +473,14 @@ class MainWindow(QMainWindow):
         self.settings = None
         self._build()
         self._menus()
+        # However the app ends (Quit, the last window, a session ending), the
+        # core must not go on running a voiceover nobody will see.
+        app = QApplication.instance()
+        if app:
+            app.aboutToQuit.connect(self._about_to_quit)
+
+    def _about_to_quit(self):
+        self.stop_cores(wait_ms=3000)
 
     # Layout -------------------------------------------------------------
 
@@ -611,6 +659,7 @@ class MainWindow(QMainWindow):
         a.setShortcut(QKeySequence.Open)
         a.triggered.connect(self.open_files)
         m.addAction(a)
+        self.open_action = a
         q = QAction(themed_icon(["application-exit"]), "&Quit", self)
         q.setShortcut(QKeySequence.Quit)
         q.triggered.connect(self.close)
@@ -636,6 +685,10 @@ class MainWindow(QMainWindow):
     def _got_status(self, res, with_clients=False):
         if not res.ok:
             self.append_log("Could not read the status: " + res.message())
+            why = res.unreported_failure()
+            if why:  # the core can't run at all: every action would fail
+                self.banner.setText(why)
+                self.banner.show()
             return
         self.status = res.result()
         warn = self.status.get("secrets_warning")
@@ -755,11 +808,15 @@ class MainWindow(QMainWindow):
     # Scripts -------------------------------------------------------------
 
     def open_files(self):
+        if self.run_core:
+            return
         paths, _ = QFileDialog.getOpenFileNames(self, "Open scripts", os.path.expanduser("~"), "Scripts (*.txt);;All files (*)")
         if paths:
             self.add_files(paths)
 
     def add_files(self, paths):
+        if self.run_core:
+            return  # not during a run (Open… and the list are disabled too)
         known = {p["file"] for p in self.previews}
         paths = [os.path.abspath(p) for p in paths if os.path.abspath(p) not in known]
         if not paths:
@@ -773,15 +830,24 @@ class MainWindow(QMainWindow):
         for e in res.events:
             if e.get("type") == "error":
                 self.show_error(e)
+        why = res.unreported_failure()
+        if why:
+            self.show_error({"message": why})
+            self.append_log("Error: " + why)
+            self._log_stderr(res)
         self._refresh_list()
 
     def remove_selected(self):
+        if self.run_core:
+            return
         rows = sorted({self.list.row(i) for i in self.list.selectedItems()}, reverse=True)
         for r in rows:
             del self.previews[r]
         self._refresh_list()
 
     def clear_scripts(self):
+        if self.run_core:
+            return
         self.previews = []
         self._refresh_list()
 
@@ -840,8 +906,11 @@ class MainWindow(QMainWindow):
         self.check_btn.setEnabled(has and client)
         self.run_btn.setToolTip("Make the voiceovers, file them in Drive and send the links" if client else "Type the client name")
         self.check_btn.setToolTip("Check the scripts, voice and connections without spending credits" if client else "Type the client name")
+        # The list is the run's job list: it can't change mid-run.
         for w in (self.open_btn, self.remove_btn, self.clear_btn, self.client, self.voice, self.model, self.whatsapp, self.email, self.list):
             w.setEnabled(not running)
+        if hasattr(self, "open_action"):
+            self.open_action.setEnabled(not running)
         self.drop_hint.setVisible(not has)
 
     # Run -----------------------------------------------------------------
@@ -920,7 +989,17 @@ class MainWindow(QMainWindow):
             self.auth_link.show()
 
     def _run_done(self, res, dry):
-        if res.code == 2 and not any(e.get("type") == "error" for e in res.events):
+        why = res.unreported_failure()
+        if why:
+            # The core is missing, could not start, was killed or crashed:
+            # it reported nothing, so say so here.
+            for w in self.steps.values():
+                if w.state == "running":
+                    w.set("failed", None)
+            self.show_error({"message": why})
+            self.append_log("Error: " + why)
+            self._log_stderr(res)
+        elif not res.ok and not any(e.get("type") == "error" for e in res.events):
             self.show_error({"message": res.message()})
         self.run_core = None
         self._update_buttons()
@@ -959,6 +1038,26 @@ class MainWindow(QMainWindow):
             lay.addWidget(b, 0, Qt.AlignTop)
         self.errors_lay.addWidget(box)
 
+    def _log_stderr(self, res):
+        """Puts what the core wrote on stderr into the log (a crash's trace)."""
+        lines = [l for l in res.stderr.splitlines() if l.strip()]
+        for line in lines[:40]:
+            self.append_log("core: " + line)
+        if len(lines) > 40:
+            self.append_log("core: … %d more lines" % (len(lines) - 40))
+
+    def stop_cores(self, wait_ms=0):
+        """Stops the run and any Settings action: SIGTERM, which the core
+        turns into a clean cancel. Called when the app quits, so a run does
+        not go on spending credits with no window to show it."""
+        cores = [self.run_core, self.settings.busy_core if self.settings else None]
+        cores = [c for c in cores if c]
+        for c in cores:
+            c.cancel()
+        for c in cores:
+            if wait_ms and c.proc:
+                c.proc.waitForFinished(wait_ms)
+
     def append_log(self, line, job=None):
         if job is not None and self.job_count > 1:
             line = "[script %d] %s" % (job + 1, line)
@@ -985,8 +1084,7 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, APP_NAME, "A run is in progress. Cancel it and quit?") != QMessageBox.Yes:
                 e.ignore()
                 return
-            self.run_core.cancel()
-            self.run_core.proc.waitForFinished(3000)
+        self.stop_cores(wait_ms=3000)
         e.accept()
 
 
@@ -1296,7 +1394,7 @@ class SettingsDialog(QDialog):
             a = res.result()
             if res.ok and a:
                 st = settings_store()
-                st["google_account"] = a.get("email") or a.get("name") or ""
+                st["google_account"] = (a.get("email") or "").strip() or (a.get("name") or "").strip()
                 save_settings_store(st)
                 self.main.refresh_clients()
             self.auth_link.setText("")
@@ -1305,7 +1403,7 @@ class SettingsDialog(QDialog):
             if e.get("type") == "auth_url":
                 self.auth_link.setText('<a href="%s">If the browser did not open, open the Google sign-in page</a>' % e.get("url"))
 
-        self.action(args, lambda r: "Connected as %s." % ((r.result() or {}).get("email") or "Google"), refresh=True, on_result=got, on_event=ev)
+        self.action(args, connected_message, refresh=True, on_result=got, on_event=ev)
         self.set_notice("Waiting for Google in the browser…")
 
     def disconnect_google(self):
@@ -1325,6 +1423,14 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "Import client_secret.json", os.path.expanduser("~"), "JSON (*.json)")
         if path:
             self.connect_google(path)
+
+
+def connected_message(res):
+    """After Connect Google: "Connected as <email>", else the account's name
+    (the core always sends "email", empty when Google gave none)."""
+    a = res.result() or {}
+    who = (a.get("email") or "").strip() or (a.get("name") or "").strip()
+    return "Connected as %s." % who if who else "Connected."
 
 
 def gui_state_path():

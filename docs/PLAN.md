@@ -100,6 +100,7 @@ Each script runs four steps in order. A failure stops that script, names the fai
    - Normalise recipients. A number starting with `0` needs the "Default country code" setting (for example `880`). Without it, fail with a message that says exactly that.
    - Before spending credits, show an estimate: characters, number of requests, credits left (`GET /v1/user/subscription`; skip quietly if the key lacks permission).
    - A title already used by an earlier script of the same run (ignoring case) fails here: both would land in `<client>/<title>`.
+   - So does a local MP3 path already used by an earlier script of the run, compared ignoring case (a Mac's default disk does), when the local copy is on: different titles can share one file, because `/`, `\` and `:` become `-` in local names (`Ep 5/1` and `Ep 5:1` are both `Ep 5-1.mp3`). (Added after v0.1.0, bugs.txt item 1.)
    - After the Google check, find or create the client folder (once per run, then cached; see Drive below), so a Drive problem costs no credits.
 2. **Voiceover (ElevenLabs)**
    - Resolve the voice. A 20-character ID is used as is. A name is matched case-insensitively against the account's voices: exact, then the part before `" - "`, then a unique prefix. Ambiguous names fail and list the matches.
@@ -212,7 +213,7 @@ These facts were checked against vendor docs on the date above. Rows marked **ve
 
 ## Core CLI contract
 
-The `scriptcast` binary is the only thing that touches the network or the keychain; both GUIs call it. With `--json`, stdout carries one JSON object per line and nothing else, and human logs go to stderr.
+The `scriptcast` binary is the only thing that touches the network or the keychain; both GUIs call it. With `--json`, stdout carries one JSON object per line and nothing else, and human logs go to stderr. No line holds a character that any line splitter treats as a break: encoding/json escapes control characters, U+2028 and U+2029, and the core also escapes U+0085 as `\u0085` (added after v0.1.0: Swift's `bytes.lines` and Python's `str.splitlines` split there, and an event with it in a title vanished).
 
 | Command | Purpose |
 |---|---|
@@ -262,6 +263,12 @@ A native SwiftUI app that builds with the Xcode Command Line Tools alone, so nei
 - Bundle: `Scriptcast.app/Contents/MacOS/Scriptcast` (GUI), `Contents/Helpers/scriptcast` (core), `Info.plist`, `Resources/AppIcon.icns`. Sign ad hoc with `codesign --force --deep -s -`. (Changed in Phase 7: `Contents/MacOS/scriptcast` is the same file as `Contents/MacOS/Scriptcast` on the default case-insensitive APFS, so the core overwrote the GUI.)
 - Find the core at `Bundle.main.bundleURL` + `Contents/Helpers/scriptcast`.
 - Run it with `Process` + `Pipe`. Read both pipes with `readabilityHandler`, split stdout on `\n` only, decode each line as an event, and take the exit status from `terminationHandler`. Write secrets to stdin, then close it. Never call `waitUntilExit()`, `readToEnd()` or `bytes.lines` from a Swift task. (Changed after Phase 12: `waitUntilExit()` after an `await` hung the self-test on CI, and `bytes.lines` also splits at U+0085.)
+- Both apps (added after v0.1.0, bugs.txt):
+  - A run or parse that ends without the core's own report (core missing, exit 127; cannot start, 126; killed by a signal; no final `done` event) shows an error saying so, marks running steps failed and puts the core's stderr in the log. A status check that fails that way shows a banner.
+  - Quitting stops the core: SIGTERM to the run and any Settings action on `NSApplication.willTerminateNotification` (macOS) or `aboutToQuit` and window close (Linux). Quitting mid-run asks first.
+  - Each `result` event is shown as it arrives, so the first link of a batch can be copied before the last script finishes.
+  - Open…, its menu item and drops do nothing during a run.
+  - "Connected as" uses the email, else the account name, else just "Connected." (the core always sends `email`, empty when Google gives none).
 
 ### Main window, top to bottom
 
