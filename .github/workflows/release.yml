@@ -1,0 +1,68 @@
+# CI for every push and pull request, and releases for v* tags.
+# Only actions/checkout, actions/setup-go and the preinstalled gh CLI are
+# used, to keep third-party actions out of the supply chain.
+name: ci-and-release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      draft_release:
+        description: "Build every release asset into a DRAFT release (visible only to the repo owner)"
+        type: boolean
+        default: false
+      tag:
+        description: "Tag name for the draft release"
+        type: string
+        default: v0.1.0
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go vet and test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install ffmpeg (MP3 join test)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: go test
+        env:
+          SCRIPTCAST_REQUIRE_FFMPEG: "1"
+        run: go test -race ./...
+      - name: Linux build
+        run: CGO_ENABLED=0 go build -trimpath -o /tmp/scriptcast ./cmd/scriptcast && /tmp/scriptcast version
+
+  macos:
+    name: macOS app build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Build Scriptcast.app
+        run: scripts/build-macos.sh
+      - name: Launch the app and take a screenshot
+        continue-on-error: true
+        run: |
+          open dist/Scriptcast.app
+          sleep 12
+          pgrep -x Scriptcast >/dev/null || { echo "the app is not running"; exit 1; }
+          screencapture -x /tmp/shot.png
+          sips -Z 1100 /tmp/shot.png >/dev/null
+          echo "SCREENSHOT-BEGIN"
+          base64 -i /tmp/shot.png -b 120
+          echo "SCREENSHOT-END"
+          pkill -x Scriptcast || true

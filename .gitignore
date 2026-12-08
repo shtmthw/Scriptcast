@@ -1,2 +1,3 @@
-/scriptcast
 /dist/
+/scriptcast
+internal/buildinfo/zz_release_client.go
