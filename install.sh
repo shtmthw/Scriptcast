@@ -116,9 +116,16 @@ download_release() {
 	if [ "${SCRIPTCAST_FROM_SOURCE:-}" = 1 ]; then
 		return 1
 	fi
-	if ! fetch "$RELEASE_URL/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-		return 1
-	fi
+	# Only "not found" means there is no release yet; any other failure
+	# stops here rather than quietly building from source.
+	local code
+	code="$(curl -sSL --proto '=https,http' --retry 2 --connect-timeout 20 -o "$TMP/SHA256SUMS" -w '%{http_code}' "$RELEASE_URL/SHA256SUMS" 2>/dev/null || true)"
+	[ "$code" = 000 ] && code=""
+	case "$code" in
+		200) ;;
+		404) return 1 ;;
+		*) die "cannot reach $RELEASE_URL (HTTP ${code:-no answer}); check the internet connection and try again" ;;
+	esac
 	say "Downloading $asset"
 	fetch "$RELEASE_URL/$asset" "$TMP/$asset" || die "cannot download $RELEASE_URL/$asset"
 	sha256_check "$TMP" "$asset"

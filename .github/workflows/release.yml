@@ -81,7 +81,7 @@ jobs:
           bash -n install.sh
           (cd dist && sha256sum scriptcast-linux-*.tar.gz > SHA256SUMS)
           (cd dist && python3 -m http.server 18765 --bind 127.0.0.1 >/dev/null 2>&1 &)
-          sleep 1
+          for i in $(seq 1 40); do curl -fs -o /dev/null http://127.0.0.1:18765/SHA256SUMS && break; sleep 0.5; done
           SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_PREFIX="$RUNNER_TEMP/prefix" bash install.sh
           "$RUNNER_TEMP/prefix/bin/scriptcast" version
           test -f "$RUNNER_TEMP/prefix/share/applications/scriptcast.desktop"
@@ -114,7 +114,7 @@ jobs:
           /bin/bash -n install.sh
           (cd dist && shasum -a 256 Scriptcast-macos.zip scriptcast-darwin-universal.tar.gz > SHA256SUMS)
           (cd dist && python3 -m http.server 18765 --bind 127.0.0.1 >/dev/null 2>&1 &)
-          sleep 1
+          for i in $(seq 1 40); do curl -fs -o /dev/null http://127.0.0.1:18765/SHA256SUMS && break; sleep 0.5; done
           SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_APP_DIR="$RUNNER_TEMP/Apps" SCRIPTCAST_NO_OPEN=1 /bin/bash install.sh
           "$RUNNER_TEMP/Apps/Scriptcast.app/Contents/MacOS/Scriptcast" --selftest "examples/Sample Episode.txt"
           ~/.local/bin/scriptcast version
