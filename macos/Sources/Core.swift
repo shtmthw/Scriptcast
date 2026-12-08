@@ -74,10 +74,13 @@ final class Core {
         return d
     }()
 
-    /// The core inside the app bundle, else a development copy.
+    /// The core inside the app bundle (Contents/Helpers/scriptcast), else a
+    /// development copy. It is not in Contents/MacOS: on a case-insensitive
+    /// disk that name is the GUI's own executable.
     static func executableURL() -> URL? {
-        if let u = Bundle.main.url(forAuxiliaryExecutable: "scriptcast") {
-            return u
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/scriptcast")
+        if FileManager.default.isExecutableFile(atPath: helper.path) {
+            return helper
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         for p in ["\(home)/.local/bin/scriptcast", "/opt/homebrew/bin/scriptcast", "/usr/local/bin/scriptcast"] {

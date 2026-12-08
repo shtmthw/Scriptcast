@@ -253,8 +253,8 @@ A native SwiftUI app that builds with the Xcode Command Line Tools alone, so nei
 - Deployment target macOS 14, runs on Tahoe 26.x. Compile with `-swift-version 5` so Swift 6 strict-concurrency checks can't break the build.
 - No macros: `ObservableObject` with `@Published`, not `@Observable`. Keep the Swift layer thin; logic stays in the Go core.
 - No `.xcodeproj`. `scripts/build-macos.sh` runs `swiftc -parse-as-library -O -target <arch>-apple-macos14.0 Sources/*.swift` once per arch and merges with `lipo`, then does the same for the Go core.
-- Bundle: `Scriptcast.app/Contents/MacOS/Scriptcast` (GUI), `Contents/MacOS/scriptcast` (core), `Info.plist`, `Resources/AppIcon.icns`. Sign ad hoc with `codesign --force --deep -s -`.
-- Find the core with `Bundle.main.url(forAuxiliaryExecutable: "scriptcast")`.
+- Bundle: `Scriptcast.app/Contents/MacOS/Scriptcast` (GUI), `Contents/Helpers/scriptcast` (core), `Info.plist`, `Resources/AppIcon.icns`. Sign ad hoc with `codesign --force --deep -s -`. (Changed in Phase 7: `Contents/MacOS/scriptcast` is the same file as `Contents/MacOS/Scriptcast` on the default case-insensitive APFS, so the core overwrote the GUI.)
+- Find the core at `Bundle.main.bundleURL` + `Contents/Helpers/scriptcast`.
 - Run it with `Process` + `Pipe`, read `fileHandleForReading.bytes.lines`, decode each line as an event. Write secrets to stdin, then close it.
 
 ### Main window, top to bottom

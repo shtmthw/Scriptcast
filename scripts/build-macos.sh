@@ -63,9 +63,11 @@ main() {
 	echo "==> Bundle"
 	local app="$out/Scriptcast.app"
 	rm -rf "$app"
-	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+	# The core goes in Contents/Helpers: on the default case-insensitive file
+	# system, a core in Contents/MacOS would be the same file as the GUI.
+	mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 	lipo -create "$build/Scriptcast-arm64" "$build/Scriptcast-x86_64" -output "$app/Contents/MacOS/Scriptcast"
-	lipo -create "$build/scriptcast-arm64" "$build/scriptcast-amd64" -output "$app/Contents/MacOS/scriptcast"
+	lipo -create "$build/scriptcast-arm64" "$build/scriptcast-amd64" -output "$app/Contents/Helpers/scriptcast"
 	cp macos/Info.plist "$app/Contents/Info.plist"
 	plutil -replace CFBundleShortVersionString -string "$plist_version" "$app/Contents/Info.plist"
 	plutil -replace CFBundleVersion -string "$plist_version" "$app/Contents/Info.plist"
@@ -76,14 +78,14 @@ main() {
 	codesign --force --deep -s - "$app"
 	codesign --verify --deep --strict "$app"
 	lipo -archs "$app/Contents/MacOS/Scriptcast"
-	lipo -archs "$app/Contents/MacOS/scriptcast"
-	"$app/Contents/MacOS/scriptcast" version
+	lipo -archs "$app/Contents/Helpers/scriptcast"
+	"$app/Contents/Helpers/scriptcast" version
 
 	if [ "${ZIP:-}" = 1 ]; then
 		echo "==> Archives"
 		rm -f "$out/Scriptcast-macos.zip" "$out/scriptcast-darwin-universal.tar.gz"
 		ditto -c -k --keepParent "$app" "$out/Scriptcast-macos.zip"
-		tar -C "$app/Contents/MacOS" -czf "$out/scriptcast-darwin-universal.tar.gz" scriptcast
+		tar -C "$app/Contents/Helpers" -czf "$out/scriptcast-darwin-universal.tar.gz" scriptcast
 	fi
 	echo "Built $app"
 }

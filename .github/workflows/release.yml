@@ -76,6 +76,17 @@ jobs:
             base64 -w 120 "$f"
             echo "SCREENSHOT-END"
           done
+      - name: Installer (release path against a local server, then uninstall)
+        run: |
+          bash -n install.sh
+          (cd dist && sha256sum scriptcast-linux-*.tar.gz > SHA256SUMS)
+          (cd dist && python3 -m http.server 18765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_PREFIX="$RUNNER_TEMP/prefix" bash install.sh
+          "$RUNNER_TEMP/prefix/bin/scriptcast" version
+          test -f "$RUNNER_TEMP/prefix/share/applications/scriptcast.desktop"
+          SCRIPTCAST_PREFIX="$RUNNER_TEMP/prefix" bash install.sh --uninstall
+          test ! -e "$RUNNER_TEMP/prefix/bin/scriptcast"
 
   macos:
     name: macOS app build
@@ -88,7 +99,7 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - name: Build Scriptcast.app
-        run: scripts/build-macos.sh
+        run: ZIP=1 scripts/build-macos.sh
       - name: App and core agree on the JSON (self-test, no account needed)
         run: dist/Scriptcast.app/Contents/MacOS/Scriptcast --selftest "examples/Sample Episode.txt"
       - name: Launch the app
@@ -97,6 +108,18 @@ jobs:
           sleep 10
           pgrep -x Scriptcast >/dev/null || { echo "the app quit or crashed on launch"; exit 1; }
           pkill -x Scriptcast || true
+      - name: Installer under macOS's bash 3.2 (release path, then uninstall)
+        run: |
+          /bin/bash --version | head -1
+          /bin/bash -n install.sh
+          (cd dist && shasum -a 256 Scriptcast-macos.zip scriptcast-darwin-universal.tar.gz > SHA256SUMS)
+          (cd dist && python3 -m http.server 18765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_APP_DIR="$RUNNER_TEMP/Apps" SCRIPTCAST_NO_OPEN=1 /bin/bash install.sh
+          "$RUNNER_TEMP/Apps/Scriptcast.app/Contents/MacOS/Scriptcast" --selftest "examples/Sample Episode.txt"
+          ~/.local/bin/scriptcast version
+          SCRIPTCAST_APP_DIR="$RUNNER_TEMP/Apps" /bin/bash install.sh --uninstall
+          test ! -e "$RUNNER_TEMP/Apps/Scriptcast.app"
       - name: Screenshots (demo data, drawn offscreen by the app)
         run: |
           dist/Scriptcast.app/Contents/MacOS/Scriptcast --screenshots "$RUNNER_TEMP/shots"
@@ -106,3 +129,93 @@ jobs:
             base64 -i "$f" -b 120
             echo "SCREENSHOT-END"
           done
+
+  # Releases: a v* tag publishes one; a manual run with draft_release builds
+  # every asset into a draft only the repository owner sees. Assets travel
+  # between jobs through the release itself (gh), not third-party actions.
+  release-create:
+    name: Release - create draft
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.draft_release)
+    needs: [go, linux-gui, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the draft release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; its assets will be replaced"
+          else
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Scriptcast $TAG" \
+              --notes "Install or update: curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | bash"
+          fi
+
+  release-macos:
+    name: Release - macOS assets
+    needs: release-create
+    runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build (universal app and core)
+        env:
+          SCRIPTCAST_GOOGLE_CLIENT_ID: ${{ secrets.SCRIPTCAST_GOOGLE_CLIENT_ID }}
+          SCRIPTCAST_GOOGLE_CLIENT_SECRET: ${{ secrets.SCRIPTCAST_GOOGLE_CLIENT_SECRET }}
+        run: VERSION="$TAG" ZIP=1 scripts/build-macos.sh
+      - run: dist/Scriptcast.app/Contents/MacOS/Scriptcast --selftest "examples/Sample Episode.txt"
+      - run: gh release upload "$TAG" dist/Scriptcast-macos.zip dist/scriptcast-darwin-universal.tar.gz --clobber
+
+  release-linux:
+    name: Release - Linux assets
+    needs: release-create
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build (amd64 and arm64 tarballs)
+        env:
+          SCRIPTCAST_GOOGLE_CLIENT_ID: ${{ secrets.SCRIPTCAST_GOOGLE_CLIENT_ID }}
+          SCRIPTCAST_GOOGLE_CLIENT_SECRET: ${{ secrets.SCRIPTCAST_GOOGLE_CLIENT_SECRET }}
+        run: VERSION="$TAG" scripts/build-linux.sh
+      - run: gh release upload "$TAG" dist/scriptcast-linux-amd64.tar.gz dist/scriptcast-linux-arm64.tar.gz --clobber
+
+  release-finish:
+    name: Release - SHA256SUMS and publish
+    needs: [release-macos, release-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checksums
+        run: |
+          mkdir assets
+          gh release download "$TAG" -D assets \
+            -p Scriptcast-macos.zip -p scriptcast-darwin-universal.tar.gz \
+            -p scriptcast-linux-amd64.tar.gz -p scriptcast-linux-arm64.tar.gz
+          (cd assets && sha256sum Scriptcast-macos.zip scriptcast-darwin-universal.tar.gz scriptcast-linux-amd64.tar.gz scriptcast-linux-arm64.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          gh release upload "$TAG" assets/SHA256SUMS --clobber
+      - name: Publish (tags only; manual runs stay drafts)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release edit "$TAG" --draft=false --latest
