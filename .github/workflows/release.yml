@@ -1,4 +1,6 @@
-# CI for every push and pull request, and releases for v* tags.
+# CI for every push and pull request. Every push to main (a merge) also
+# publishes the next patch release (scripts/next-version.sh), which the
+# one-line installer installs or updates to. A v* tag publishes that version.
 # Only actions/checkout, actions/setup-go and the preinstalled gh CLI are
 # used, to keep third-party actions out of the supply chain.
 name: ci-and-release
@@ -15,12 +17,19 @@ on:
         type: boolean
         default: false
       tag:
-        description: "Tag name for the draft release"
+        description: "Tag for the draft release (empty: the next patch version)"
         type: string
-        default: v0.1.0
+        default: ""
 
 permissions:
   contents: read
+
+# Runs on main go one at a time, so two quick merges cannot pick the same
+# version. A newer push replaces a run still waiting to start (its release
+# then includes both). Other branches are not held back.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'main-release' || format('run-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   go:
@@ -76,7 +85,7 @@ jobs:
             base64 -w 120 "$f"
             echo "SCREENSHOT-END"
           done
-      - name: Installer (release path against a local server, then uninstall)
+      - name: Installer (release path against a local server, update in place, then uninstall)
         run: |
           bash -n install.sh
           (cd dist && sha256sum scriptcast-linux-*.tar.gz > SHA256SUMS)
@@ -85,8 +94,13 @@ jobs:
           SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_PREFIX="$RUNNER_TEMP/prefix" bash install.sh
           "$RUNNER_TEMP/prefix/bin/scriptcast" version
           test -f "$RUNNER_TEMP/prefix/share/applications/scriptcast.desktop"
+          test -f "$RUNNER_TEMP/prefix/share/doc/scriptcast/LICENSE"
+          # The same command again updates the installed copy in place.
+          SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_PREFIX="$RUNNER_TEMP/prefix" bash install.sh | tee "$RUNNER_TEMP/update.txt"
+          grep -q "^==> Updated Scriptcast under .* (was scriptcast " "$RUNNER_TEMP/update.txt"
           SCRIPTCAST_PREFIX="$RUNNER_TEMP/prefix" bash install.sh --uninstall
           test ! -e "$RUNNER_TEMP/prefix/bin/scriptcast"
+          test ! -e "$RUNNER_TEMP/prefix/share/doc/scriptcast"
 
   macos:
     name: macOS app build
@@ -118,8 +132,12 @@ jobs:
           (cd dist && python3 -m http.server 18765 --bind 127.0.0.1 >/dev/null 2>&1 &)
           for i in $(seq 1 40); do curl -fs -o /dev/null http://127.0.0.1:18765/SHA256SUMS && break; sleep 0.5; done
           SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_APP_DIR="$RUNNER_TEMP/Apps" SCRIPTCAST_NO_OPEN=1 /bin/bash install.sh
-          "$RUNNER_TEMP/Apps/Scriptcast.app/Contents/MacOS/Scriptcast" --selftest "examples/Sample Episode.txt"
+          scripts/ci-selftest.sh "$RUNNER_TEMP/Apps/Scriptcast.app/Contents/MacOS/Scriptcast" "examples/Sample Episode.txt" 1
           ~/.local/bin/scriptcast version
+          test -f "$RUNNER_TEMP/Apps/Scriptcast.app/Contents/Resources/LICENSE"
+          # The same command again updates the installed app in place.
+          SCRIPTCAST_RELEASE_URL=http://127.0.0.1:18765 SCRIPTCAST_APP_DIR="$RUNNER_TEMP/Apps" SCRIPTCAST_NO_OPEN=1 /bin/bash install.sh | tee "$RUNNER_TEMP/update.txt"
+          grep -q "^==> Updated .*/Scriptcast.app (was scriptcast " "$RUNNER_TEMP/update.txt"
           SCRIPTCAST_APP_DIR="$RUNNER_TEMP/Apps" /bin/bash install.sh --uninstall
           test ! -e "$RUNNER_TEMP/Apps/Scriptcast.app"
       - name: Screenshots (demo data, drawn offscreen by the app)
@@ -132,45 +150,77 @@ jobs:
             echo "SCREENSHOT-END"
           done
 
-  # Releases: a v* tag publishes one; a manual run with draft_release (or a
-  # push with "[draft release]" in the message) builds every asset into a
-  # draft only the repository owner sees. Assets travel
-  # between jobs through the release itself (gh), not third-party actions.
+  # Releases, after every CI job passes:
+  # - a push to main (a merge) publishes the next patch version;
+  # - a v* tag publishes that version (start a new minor or major this way);
+  # - a manual run with draft_release, or a push to another branch with
+  #   "[draft release]" in the message, stops at a draft only the owner sees.
+  # Assets travel between jobs through the release itself (gh), not
+  # third-party actions.
   release-create:
     name: Release - create draft
-    # workflow_dispatch only works once this file is on the default branch;
-    # until then a push whose message contains "[draft release]" does the same.
     if: >-
       startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.draft_release) ||
       (github.event_name == 'push' && contains(github.event.head_commit.message, '[draft release]'))
     needs: [go, linux-gui, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'v0.1.0' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Create the draft release
+      - name: Pick the version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; its assets will be replaced"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
           else
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Scriptcast $TAG" \
-              --notes "Install or update: curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | bash"
+            tag="$(git ls-remote --tags --refs origin | sed 's#.*refs/tags/##' | scripts/next-version.sh)"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::not a release version: $tag (expected vMAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          echo "Version $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create the draft release
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" = true ]; then
+              echo "Draft $TAG already exists; its assets will be replaced, and it now points at $GITHUB_SHA"
+              gh release edit "$TAG" --target "$GITHUB_SHA" >/dev/null
+            elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "Release $TAG is already published; its assets will be replaced"
+            else
+              echo "::error::release $TAG is already published; it is never overwritten"
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Scriptcast $TAG" --generate-notes \
+              --notes "Install, or update an installed copy, on macOS or Arch Linux: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | bash\`"
           fi
 
   release-macos:
     name: Release - macOS assets
     needs: release-create
     runs-on: macos-15
+    timeout-minutes: 30
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'v0.1.0' }}
+      TAG: ${{ needs.release-create.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -181,7 +231,7 @@ jobs:
           SCRIPTCAST_GOOGLE_CLIENT_ID: ${{ secrets.SCRIPTCAST_GOOGLE_CLIENT_ID }}
           SCRIPTCAST_GOOGLE_CLIENT_SECRET: ${{ secrets.SCRIPTCAST_GOOGLE_CLIENT_SECRET }}
         run: VERSION="$TAG" ZIP=1 scripts/build-macos.sh
-      - run: dist/Scriptcast.app/Contents/MacOS/Scriptcast --selftest "examples/Sample Episode.txt"
+      - run: scripts/ci-selftest.sh dist/Scriptcast.app/Contents/MacOS/Scriptcast "examples/Sample Episode.txt" 1
       - run: gh release upload "$TAG" dist/Scriptcast-macos.zip dist/scriptcast-darwin-universal.tar.gz --clobber
 
   release-linux:
@@ -192,7 +242,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'v0.1.0' }}
+      TAG: ${{ needs.release-create.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -207,13 +257,13 @@ jobs:
 
   release-finish:
     name: Release - SHA256SUMS and publish
-    needs: [release-macos, release-linux]
+    needs: [release-create, release-macos, release-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'v0.1.0' }}
+      TAG: ${{ needs.release-create.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: Checksums
@@ -226,6 +276,22 @@ jobs:
             -p scriptcast-linux-amd64.tar.gz -p scriptcast-linux-arm64.tar.gz
           (cd "$dir" && sha256sum Scriptcast-macos.zip scriptcast-darwin-universal.tar.gz scriptcast-linux-amd64.tar.gz scriptcast-linux-arm64.tar.gz > SHA256SUMS && cat SHA256SUMS)
           gh release upload "$TAG" "$dir/SHA256SUMS" --clobber
-      - name: Publish (tags only; manual runs stay drafts)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish (main and v* tags; other runs stay drafts)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         run: gh release edit "$TAG" --draft=false --latest
+      - name: The one-line installer now installs this version
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: |
+          # install.sh downloads releases/latest, as the README's one-liner does.
+          for i in 1 2 3 4 5 6; do
+            rm -rf "$RUNNER_TEMP/p"
+            if SCRIPTCAST_PREFIX="$RUNNER_TEMP/p" bash install.sh >"$RUNNER_TEMP/install.txt" 2>&1 &&
+              "$RUNNER_TEMP/p/bin/scriptcast" version | grep -q "^scriptcast $TAG "; then
+              "$RUNNER_TEMP/p/bin/scriptcast" version
+              exit 0
+            fi
+            sleep 10
+          done
+          cat "$RUNNER_TEMP/install.txt"
+          echo "::error::the installer did not install $TAG from the latest release"
+          exit 1

@@ -40,7 +40,7 @@ main() {
 		echo "==> linux/$arch"
 		local name="scriptcast-linux-$arch"
 		local root="$STAGE/$name"
-		mkdir -p "$root/bin" "$root/share/scriptcast" "$root/share/applications" "$root/share/icons/hicolor/scalable/apps"
+		mkdir -p "$root/bin" "$root/share/scriptcast" "$root/share/applications" "$root/share/icons/hicolor/scalable/apps" "$root/share/doc/scriptcast"
 		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
 			-ldflags "-s -w -X github.com/shtmthw/scriptcast/internal/buildinfo.Version=$version -X github.com/shtmthw/scriptcast/internal/buildinfo.Commit=$commit" \
 			-o "$root/bin/scriptcast" ./cmd/scriptcast
@@ -48,6 +48,7 @@ main() {
 		install -m 0755 linux/scriptcast_gui.py "$root/share/scriptcast/scriptcast_gui.py"
 		install -m 0644 linux/scriptcast.desktop "$root/share/applications/scriptcast.desktop"
 		install -m 0644 assets/icon.svg "$root/share/icons/hicolor/scalable/apps/scriptcast.svg"
+		install -m 0644 LICENSE "$root/share/doc/scriptcast/LICENSE"
 		tar -C "$STAGE" --owner=0 --group=0 --numeric-owner -czf "$out/$name.tar.gz" "$name"
 		echo "    $out/$name.tar.gz"
 	done

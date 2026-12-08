@@ -316,9 +316,10 @@ curl -fsSL https://raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh 
 Use only `actions/checkout`, `actions/setup-go` and the preinstalled `gh` CLI, to keep third-party actions out of the supply chain.
 
 - Every push and PR: `go vet`, `go test ./...`, Linux build, and a macOS runner build of the app. The macOS job is the only place Swift compiles, so it must run on every change.
-- Tag `v*`: core for darwin arm64 and amd64 merged with `lipo`; Swift built for both arches into a universal app; ad-hoc sign; zip with `ditto`. Linux amd64 and arm64 tarballs (core, GUI, `.desktop`, icon). Write `SHA256SUMS`, then `gh release create`.
-- The four assets (Phase 9): `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz` (the core alone, for headless Macs), `scriptcast-linux-amd64.tar.gz`, `scriptcast-linux-arm64.tar.gz`, plus `SHA256SUMS`. Jobs pass assets through the release with `gh` (no artifact actions): create a draft, upload from the macOS and Linux jobs, add `SHA256SUMS`, then publish (tags only). A manual run with `draft_release`, or a push whose message contains `[draft release]`, stops at the draft.
-- CI also runs the Linux GUI tests offscreen (against a fake core and the real one), the macOS app's `--selftest` (the app and the core agree on the JSON; 30 runs through `scripts/ci-selftest.sh`, which fails a run still going after 60 seconds and prints a sample of its threads), both apps' `--screenshots` (base64 in the log), and the installer against a local server on Ubuntu and under macOS's `/bin/bash` 3.2.
+- Release builds: core for darwin arm64 and amd64 merged with `lipo`; Swift built for both arches into a universal app; ad-hoc sign; zip with `ditto`. Linux amd64 and arm64 tarballs (core, GUI, `.desktop`, icon, `LICENSE`). Write `SHA256SUMS`, then publish.
+- Every push to `main` (a merge) publishes the next patch release after all CI jobs pass (added after Phase 12): `scripts/next-version.sh` takes the highest `vMAJOR.MINOR.PATCH` tag and adds one to the patch (`v0.1.0` when there is none). A pushed `v*` tag publishes that version, which is how a new minor or major starts. Runs on `main` go one at a time, so two merges never pick the same version. After publishing, the job runs `install.sh` against `releases/latest` and checks that it installs the new version.
+- The four assets (Phase 9): `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz` (the core alone, for headless Macs), `scriptcast-linux-amd64.tar.gz`, `scriptcast-linux-arm64.tar.gz`, plus `SHA256SUMS`. Jobs pass assets through the release with `gh` (no artifact actions): create a draft, upload from the macOS and Linux jobs, add `SHA256SUMS`, then publish (pushes to `main` and `v*` tags). A manual run with `draft_release`, or a push to another branch whose message contains `[draft release]`, stops at the draft. A published release is never overwritten by a `main` run.
+- CI also runs the Linux GUI tests offscreen (against a fake core and the real one), the macOS app's `--selftest` (the app and the core agree on the JSON; 30 runs through `scripts/ci-selftest.sh`, which fails a run still going after 60 seconds and prints a sample of its threads), both apps' `--screenshots` (base64 in the log), and the installer against a local server on Ubuntu and under macOS's `/bin/bash` 3.2, installing once and then again to check that the same command updates in place.
 - Google client ID and secret come from repo secrets into `-ldflags` for release builds only.
 
 ## Repo layout
@@ -328,6 +329,7 @@ One Go module, `github.com/shtmthw/scriptcast`, with no third-party dependencies
 ```text
 scriptcast/
   CLAUDE.md                   rules for Claude Code (see Build phases)
+  LICENSE                     MIT
   docs/PLAN.md                this plan
   docs/SETUP.md               Google Cloud, ElevenLabs key, Meta WhatsApp setup for the agency
   go.mod
@@ -351,7 +353,7 @@ scriptcast/
   linux/test_gui.py           GUI tests (fake core, real core)
   assets/icon.svg, AppIcon.icns, icon-256.png
   packaging/arch/PKGBUILD
-  scripts/build-macos.sh, build-linux.sh, make-icons.py, ci-selftest.sh
+  scripts/build-macos.sh, build-linux.sh, make-icons.py, ci-selftest.sh, next-version.sh
   install.sh
   examples/Sample Episode.txt
   .github/workflows/release.yml

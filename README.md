@@ -28,6 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh 
 
 - **macOS 14 or later:** installs `Scriptcast.app` in `/Applications` (or `~/Applications`) and links the `scriptcast` command into `~/.local/bin`.
 - **Arch Linux:** installs `pyside6`, `libsecret` and `xdg-utils` with pacman, then Scriptcast under `~/.local` with a menu entry.
+- Update: run the same command again. It replaces the installed copy with the latest release and says which version it replaced; settings and keys stay.
 - Uninstall: `curl -fsSL https://raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh | bash -s -- --uninstall`
 
 Install with the one-liner rather than a browser download: browsers mark the unsigned macOS app as quarantined and Gatekeeper blocks it.
@@ -96,3 +97,11 @@ python3 linux/scriptcast_gui.py   # the Linux GUI, finds ./scriptcast or one on 
 ```
 
 The plan and the build log are in [docs/PLAN.md](docs/PLAN.md) and [docs/PROGRESS.md](docs/PROGRESS.md).
+
+## Releases
+
+Every merge into `main` publishes the next patch release (v0.1.0, v0.1.1, …) once CI passes, and the install command above then installs or updates to it. To start a new minor or major version, push its tag: `git tag v0.2.0 && git push origin v0.2.0`; the next merge releases v0.2.1. Details in [docs/SETUP.md](docs/SETUP.md#6-releases).
+
+## License
+
+MIT; see [LICENSE](LICENSE).

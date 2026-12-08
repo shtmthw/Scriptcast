@@ -791,3 +791,75 @@ The first CI runs that compiled Phases 11 and 12's Swift. Branch `client-folders
 **Next (owner)**
 - The five Mac checks in PLAN.md "Phase 12" with a real Drive, now on `Development`/`main`.
 - bugs.txt items 3 and 4 and most of the smaller issues are untouched: they are outside Phases 11 and 12. Item 1 was fixed by Phase 11's duplicate-title guard.
+
+## 2026-12-08 · After Phase 12: merge, MIT licence, a release on every merge into main · done (the first public release is the owner's call)
+
+Owner requests, not a PLAN.md phase: "merge and finalize, all branches", then an MIT licence and a CI/CD pipeline that releases the next build on every merge into `main`, installable or updatable with one command.
+
+**Merge and finalize**
+- `client-folders` (with `2006158`, the PROGRESS/PLAN commit) was fast-forwarded into `Development` and `main`, and all three were pushed. CI was green on all three (runs 48036544226 main, 48036544426 Development, 48036533533 client-folders).
+- `client-folders` was then deleted locally and on GitHub. Its commits are on `main` and `Development`.
+- Draft `v0.1.0` was refreshed by a manual run on `main` with `draft_release` (run 48036788247, all 7 jobs green).
+  - Its four assets were rebuilt from `2006158`, and the draft now points at that commit (it pointed at `7951936`).
+  - Downloaded here: `sha256sum -c SHA256SUMS` passes for all four, and the Linux core reports `scriptcast v0.1.0 (commit 200615882273)`.
+  - It stays a draft.
+
+**Licence**
+- New `LICENSE`: MIT, "Copyright (c) 2026 Matthew" (the git user name; change it if the copyright holder should read differently).
+- `packaging/arch/PKGBUILD`: `license=('MIT')`, and the file is installed to `/usr/share/licenses/scriptcast/LICENSE`.
+- The release builds carry it: `share/doc/scriptcast/LICENSE` in the Linux tarballs (the installer copies it under the prefix and removes it on uninstall), and `Contents/Resources/LICENSE` in the macOS app.
+- README: a License section.
+
+**Release on every merge into main** (`.github/workflows/release.yml`)
+- A push to `main` runs CI as before. Once every CI job passes, it:
+  1. picks the version;
+  2. creates a draft, or reuses a draft of that version and points it at the new commit;
+  3. builds and uploads the macOS and Linux assets and `SHA256SUMS`;
+  4. publishes the release as the latest;
+  5. runs `install.sh` against `releases/latest` (as the one-liner does) and checks that the installed core reports the new version. It tries 6 times, 10 s apart.
+- Version, from new `scripts/next-version.sh`: the highest `vMAJOR.MINOR.PATCH` tag on GitHub plus one patch; `v0.1.0` when there is none.
+  - Numeric order (v0.1.10 comes after v0.1.9). Other tags (`v1.0.0-rc1`) are ignored.
+  - A pushed `v*` tag still publishes that exact version; that is how a new minor or major starts.
+- Runs on `main` (pushes and manual drafts) go one at a time (`concurrency: main-release`), so two quick merges never pick the same version.
+  - A newer push replaces a waiting one, and its release then includes both.
+  - Other branches are not held back.
+- A `main` run never overwrites a published release; a reused draft gets fresh assets.
+- Release notes: the install/update one-liner plus GitHub's generated notes since the previous release.
+- `workflow_dispatch`'s `tag` now defaults to empty, meaning the next version.
+- The release macOS job runs the self-test through `scripts/ci-selftest.sh` (with the hang watchdog) and has a 30-minute limit.
+- Tags created by the workflow's own token start no new workflow run, so a release does not release twice.
+
+**One command installs or updates** (`install.sh`)
+- Running it over an existing copy already replaced it (macOS quits the running app first).
+- New: it reads the installed core's version first and prints `Updated <where> (was scriptcast vX.Y.Z (commit …))` instead of `Installed …`.
+- CI's installer tests (Ubuntu and macOS `/bin/bash` 3.2) now install, run the same command again, and check for that line. They also check that the LICENSE is installed and removed.
+
+**Files changed**: `LICENSE` (new), `scripts/next-version.sh` (new), `.github/workflows/release.yml`, `install.sh`, `scripts/build-linux.sh`, `scripts/build-macos.sh`, `packaging/arch/PKGBUILD`, `README.md`, `docs/SETUP.md` (section 6), `docs/PLAN.md`, this log.
+
+**Tests run (here)**
+- `scripts/next-version.sh`, 9 cases, all pass:
+  - no tags gives v0.1.0;
+  - v0.1.0 gives v0.1.1;
+  - v0.1.9 and v0.1.10 give v0.1.11;
+  - v0.2.0 beats v0.1.15;
+  - rc and non-version tags are ignored;
+  - v10 beats v9 and v2;
+  - leading zeros are read as numbers;
+  - no trailing newline;
+  - only junk gives v0.1.0.
+  
+  Against this repository today it gives `v0.1.0`.
+- `install.sh` against Linux tarballs served from 127.0.0.1, into a scratch prefix:
+  - v9.9.8 installs ("Installed …").
+  - The same command with a v9.9.9 build prints "Updated … (was scriptcast v9.9.8 …)", and the core then reports v9.9.9. CI's grep matches that line.
+  - The LICENSE is installed; uninstall removes all 6 items.
+- `bash -n` on `install.sh`, both build scripts and the PKGBUILD; the workflow parses as YAML.
+- `go vet ./...`, `gofmt -l .` and `go test ./...` pass (no Go code changed).
+- First try of the installer test: my command started the build and server in the background. A leftover test server from an earlier session was already answering on port 18767, so the first try installed an old Phase 7 build. My `pkill` then stopped that server. The rerun above used a free port and stopped its own server by PID.
+
+**Assumptions**
+- Every push to `main` is a release, docs-only changes too, as asked. Keep work on `Development` and merge into `main` when a release is wanted.
+- The PKGBUILD's `pkgver` (0.1.0) is still set by hand; the AUR is not automated.
+
+**PLAN.md edits**
+- CI section: releases on every push to `main`, the version rule, concurrency, the post-publish installer check, and the installer's update check. Repo layout: `LICENSE`, `scripts/next-version.sh`.

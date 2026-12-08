@@ -77,6 +77,7 @@ main() {
 	plutil -replace CFBundleShortVersionString -string "$plist_version" "$app/Contents/Info.plist"
 	plutil -replace CFBundleVersion -string "$plist_version" "$app/Contents/Info.plist"
 	cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+	cp LICENSE "$app/Contents/Resources/LICENSE"
 	printf 'APPL????' >"$app/Contents/PkgInfo"
 
 	echo "==> Ad-hoc signature"

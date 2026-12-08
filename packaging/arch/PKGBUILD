@@ -15,7 +15,7 @@ pkgrel=1
 pkgdesc="Turn a script into an ElevenLabs voiceover, file it in Google Drive and send the link by WhatsApp or email"
 arch=('x86_64' 'aarch64')
 url="https://github.com/shtmthw/scriptcast"
-license=('LicenseRef-unknown') # the repository has no LICENSE file yet
+license=('MIT')
 depends=('python' 'pyside6' 'libsecret' 'xdg-utils')
 makedepends=('go' 'git')
 optdepends=('ffmpeg: run the MP3 join test in check()')
@@ -58,4 +58,5 @@ package() {
 	install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/scriptcast.svg"
 	install -Dm644 "examples/Sample Episode.txt" "$pkgdir/usr/share/doc/scriptcast/examples/Sample Episode.txt"
 	install -Dm644 README.md "$pkgdir/usr/share/doc/scriptcast/README.md"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

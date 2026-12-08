@@ -74,8 +74,12 @@ Port 465 uses TLS from the start; any other port must offer STARTTLS. Scriptcast
 
 ## 6. Releases
 
-- **Draft (private):** GitHub → Actions → ci-and-release → Run workflow, tick `draft_release`. It builds every asset into a draft release that only the repository owner sees.
-- **Public:** `git tag v0.1.0 && git push origin v0.1.0`. CI builds and publishes `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz`, `scriptcast-linux-amd64.tar.gz`, `scriptcast-linux-arm64.tar.gz` and `SHA256SUMS`. The one-line installer picks up the latest published release; until there is one, it builds from source.
+- **Automatic, on every merge into `main`:** once every CI job passes, CI publishes the next patch version: the highest `vX.Y.Z` tag plus one (`v0.1.0` first, then `v0.1.1`, `v0.1.2`, …). It builds `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz`, `scriptcast-linux-amd64.tar.gz`, `scriptcast-linux-arm64.tar.gz` and `SHA256SUMS`, publishes them as the latest release, then runs the one-line installer to check it installs that version. The release notes list the changes since the previous release.
+- **Update an installed copy:** run the one-line install command again. It installs the latest release over the old one (quitting the macOS app first) and prints `Updated … (was scriptcast vX.Y.Z …)`. Settings and keys are kept.
+- **New minor or major version:** `git tag v0.2.0 && git push origin v0.2.0` publishes v0.2.0; the next merge into `main` releases v0.2.1.
+- **Draft (private):** GitHub → Actions → ci-and-release → Run workflow, tick `draft_release` (leave the tag empty for the next version). It builds every asset into a draft release that only the repository owner sees. A later merge into `main` that picks the same version publishes that draft with fresh assets.
+- Merges that land while a release is running wait for it; if several are waiting, only the newest runs, and its release includes them all.
+- The Arch `PKGBUILD` is versioned by hand (`pkgver`); set it to a published release and run `updpkgsums` before publishing it to the AUR.
 
 ## 7. Live checks
 

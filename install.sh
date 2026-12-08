@@ -150,6 +150,13 @@ source_tree() {
 	die "the source download is empty"
 }
 
+# installed_version CORE: what an installed core reports ("scriptcast v0.1.3
+# (commit …)"), or nothing when there is none.
+installed_version() {
+	[ -x "$1" ] || return 0
+	"$1" version 2>/dev/null | head -n 1 || true
+}
+
 path_hint() {
 	case ":$PATH:" in
 		*":$1:"*) ;;
@@ -192,9 +199,10 @@ install_macos() {
 	fi
 	[ -d "$app" ] || die "the download has no Scriptcast.app"
 
-	local dest
+	local dest old=""
 	dest="$(app_dir)"
 	if [ -d "$dest/Scriptcast.app" ]; then
+		old="$(installed_version "$dest/Scriptcast.app/Contents/Helpers/scriptcast")"
 		osascript -e 'quit app "Scriptcast"' >/dev/null 2>&1 || true
 		rm -rf "$dest/Scriptcast.app"
 	fi
@@ -202,7 +210,11 @@ install_macos() {
 	# A download with curl carries no quarantine flag; remove one if a copy
 	# was made from a browser download.
 	xattr -dr com.apple.quarantine "$dest/Scriptcast.app" 2>/dev/null || true
-	say "Installed $dest/Scriptcast.app"
+	if [ -n "$old" ]; then
+		say "Updated $dest/Scriptcast.app (was $old)"
+	else
+		say "Installed $dest/Scriptcast.app"
+	fi
 
 	mkdir -p "$HOME/.local/bin"
 	ln -sf "$dest/Scriptcast.app/Contents/Helpers/scriptcast" "$HOME/.local/bin/scriptcast"
@@ -319,17 +331,27 @@ install_linux() {
 	fi
 	[ -x "$tree/bin/scriptcast" ] || die "the download has no scriptcast core"
 
+	local old
+	old="$(installed_version "$prefix/bin/scriptcast")"
 	mkdir -p "$prefix/bin" "$prefix/share/scriptcast" "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"
 	install -m 0755 "$tree/bin/scriptcast" "$prefix/bin/scriptcast"
 	install -m 0755 "$tree/bin/scriptcast-gui" "$prefix/bin/scriptcast-gui"
 	install -m 0755 "$tree/share/scriptcast/scriptcast_gui.py" "$prefix/share/scriptcast/scriptcast_gui.py"
 	install -m 0644 "$tree/share/icons/hicolor/scalable/apps/scriptcast.svg" "$prefix/share/icons/hicolor/scalable/apps/scriptcast.svg"
+	if [ -f "$tree/share/doc/scriptcast/LICENSE" ]; then
+		mkdir -p "$prefix/share/doc/scriptcast"
+		install -m 0644 "$tree/share/doc/scriptcast/LICENSE" "$prefix/share/doc/scriptcast/LICENSE"
+	fi
 	# Menus do not search ~/.local/bin, so the entry runs the launcher by path.
 	sed "s|^Exec=.*|Exec=\"$prefix/bin/scriptcast-gui\" %F|" "$tree/share/applications/scriptcast.desktop" >"$prefix/share/applications/scriptcast.desktop"
 	chmod 0644 "$prefix/share/applications/scriptcast.desktop"
 	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
 	command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
-	say "Installed Scriptcast under $prefix"
+	if [ -n "$old" ]; then
+		say "Updated Scriptcast under $prefix (was $old)"
+	else
+		say "Installed Scriptcast under $prefix"
+	fi
 	"$prefix/bin/scriptcast" version || true
 	path_hint "$prefix/bin"
 
@@ -389,6 +411,10 @@ uninstall_linux() {
 	if [ -d "$prefix/share/scriptcast" ]; then
 		rm -rf "$prefix/share/scriptcast"
 		say "Removed $prefix/share/scriptcast"
+	fi
+	if [ -d "$prefix/share/doc/scriptcast" ]; then
+		rm -rf "$prefix/share/doc/scriptcast"
+		say "Removed $prefix/share/doc/scriptcast"
 	fi
 	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
 	echo "Your settings stay in ~/.config/scriptcast and your keys in the Secret Service (KWallet), under \"Scriptcast\"."
