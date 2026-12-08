@@ -111,6 +111,9 @@ enum SelfTest {
     }
 
     static func run(file: String) async -> Int32 {
+        // One line at a time, so CI's log keeps every check even if the
+        // app is killed before it exits.
+        setvbuf(stdout, nil, _IOLBF, 0)
         var failures: [String] = []
         func check(_ ok: Bool, _ what: String) {
             print((ok ? "ok   " : "FAIL ") + what)
