@@ -107,6 +107,17 @@ func TestDeliverNativeWhatsAppOnMac(t *testing.T) {
 	}
 }
 
+func TestDeliverNoOpen(t *testing.T) {
+	op := &opener{}
+	d := &Deliverer{Settings: defaultSettings(), Open: op.open, NoOpen: true, NativeWhatsApp: true}
+	job := testJob(t)
+	job.Email = nil
+	got := d.Deliver(context.Background(), job)
+	if len(op.links) != 0 || got[0].Status != StatusSkipped || !strings.Contains(got[0].Detail, "https://wa.me/8801712345678?text=") {
+		t.Errorf("opened %q, deliveries %+v", op.links, got)
+	}
+}
+
 func TestDeliverClickToChatOpenFailureGivesTheLink(t *testing.T) {
 	op := &opener{err: errors.New("xdg-open is not installed")}
 	d := &Deliverer{Settings: defaultSettings(), Open: op.open}

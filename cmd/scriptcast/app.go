@@ -71,8 +71,8 @@ func commands() []command {
 		{"status", "scriptcast status [--json]", cmdStatus},
 		{"config", "scriptcast config show [--json]\n  scriptcast config set key=value ...", cmdConfig},
 		{"secret", "scriptcast secret set NAME        (the value is read from stdin)\n  scriptcast secret delete NAME", cmdSecret},
-		{"run", "", notBuilt("run", 6)},
-		{"parse", "", notBuilt("parse", 6)},
+		{"run", runUsage, cmdRun},
+		{"parse", parseUsage, cmdParse},
 		{"voices", "scriptcast voices [--json]", cmdVoices},
 		{"models", "scriptcast models [--json]", cmdModels},
 		{"quota", "scriptcast quota [--json]", cmdQuota},
@@ -108,19 +108,11 @@ func (a *app) usage(w io.Writer) {
 			b.WriteString("  " + c.usage + "\n")
 		}
 	}
-	b.WriteString("\nNot built yet: run, parse.\n")
 	b.WriteString("\nSecret names: " + strings.Join(secrets.Names(), ", ") + "\n")
 	b.WriteString("Settings: scriptcast config show\n")
 	b.WriteString("With --json, stdout carries one JSON event per line and logs go to stderr.\n")
 	b.WriteString("Exit codes: 0 ok, 1 failed, 2 usage or config error.\n")
 	io.WriteString(w, b.String())
-}
-
-func notBuilt(name string, phase int) func(context.Context, *app, []string) int {
-	return func(_ context.Context, a *app, args []string) int {
-		ev := events.New(a.stdout, a.stderr, hasJSONFlag(args))
-		return usageError(ev, fmt.Sprintf("scriptcast %s is not built yet (build phase %d)", name, phase))
-	}
 }
 
 // usageError reports a usage or config error and returns exit code 2.

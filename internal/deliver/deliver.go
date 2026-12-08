@@ -31,6 +31,9 @@ const (
 	StatusSent   = "sent"
 	StatusOpened = "opened" // click-to-chat: WhatsApp is open, waiting for Send
 	StatusFailed = "failed"
+	// StatusSkipped is a click-to-chat link not opened (run --no-open);
+	// the detail carries the link.
+	StatusSkipped = "skipped"
 )
 
 // Delivery is the outcome for one recipient: an item of the result
@@ -105,6 +108,9 @@ type Deliverer struct {
 	// NativeWhatsApp means the macOS WhatsApp app is installed, so links
 	// use whatsapp://send instead of wa.me.
 	NativeWhatsApp bool
+	// NoOpen reports click-to-chat links as skipped instead of opening
+	// them (headless runs).
+	NoOpen bool
 
 	// Inviter sends Drive share invites in drive_invite mode, and
 	// InviteErrorCode maps its errors to GUI codes (google.ErrorCode).
@@ -188,6 +194,9 @@ func (d *Deliverer) whatsApp(ctx context.Context, job Job, p Phone, text string)
 		return Delivery{Channel: ChannelWhatsApp, To: p.E164, Status: StatusSent, Detail: sent.MessageID}
 	}
 
+	if d.NoOpen {
+		return Delivery{Channel: ChannelWhatsApp, To: p.E164, Status: StatusSkipped, Detail: "Not opened (--no-open); open this link to send it: " + ChatLink(p, text, false)}
+	}
 	link := ChatLink(p, text, d.NativeWhatsApp)
 	if d.Open == nil {
 		return Delivery{Channel: ChannelWhatsApp, To: p.E164, Status: StatusFailed, Detail: "Cannot open WhatsApp here; open this link yourself: " + link}

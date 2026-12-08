@@ -1,0 +1,12 @@
+title: Agentic AI Ep 3 - Tool Calling
+voice: Rachel
+model: eleven_multilingual_v2
+language: hi
+whatsapp: +12025550143
+email: editor@example.com
+---
+नमस्ते, और Agentic AI सीरीज़ के तीसरे एपिसोड में आपका स्वागत है। आज हम टूल कॉलिंग के बारे में बात करेंगे।
+
+A language model on its own can only write text. Tool calling lets it ask the program around it to do something: search the web, read a file, or send a message. The program runs the tool and hands the answer back.
+
+अगले एपिसोड में हम देखेंगे कि एक एजेंट कई टूल्स को एक साथ कैसे इस्तेमाल करता है। देखते रहिए!

@@ -524,21 +524,6 @@ func TestJSONUsageErrorsAreEvents(t *testing.T) {
 	}
 }
 
-func TestCommandsNotBuiltYet(t *testing.T) {
-	h := newHarness(t)
-	for _, cmd := range []string{"run", "parse"} {
-		code, _, errOut := h.run("", cmd)
-		if code != 2 || !strings.Contains(errOut, "not built yet") {
-			t.Errorf("%s: exit %d, stderr %q", cmd, code, errOut)
-		}
-		code, out, _ := h.run("", cmd, "--json")
-		if code != 2 {
-			t.Errorf("%s --json: exit %d", cmd, code)
-		}
-		lastDone(t, decodeEvents(t, out), false)
-	}
-}
-
 func TestHelpFlagOnSubcommand(t *testing.T) {
 	h := newHarness(t)
 	if code, out, _ := h.run("", "status", "-h"); code != 0 || !strings.Contains(out, "status") {

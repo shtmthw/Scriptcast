@@ -305,3 +305,80 @@ The owner asked for Phases 5 to 10 in one session. CLAUDE.md allows one phase pe
   - New Meta row for the error body, code mapping and retry list (confirmed).
   - New Meta row for 131030 and `hello_world`/`en_US` (**verify live**).
 - Sources: Meta error codes and template fundamentals links.
+
+## 2026-12-08 · Phase 6: pipeline · done
+
+Built in the same session as Phase 5, after the owner made the end-of-phase handoff optional in CLAUDE.md and asked for every remaining phase. The owner approved additive CLI and event details listed here, local commits per phase, pushing the Development branch for CI, and a draft release.
+
+**Files changed**
+- New `internal/pipeline/`:
+  - `pipeline.go`: `Runner.Run(ctx, files)` runs parse, voiceover, Drive and deliver for each file, emitting step, log, warning, error and result events. Also `Result`, `Estimate`, `SafeFileName`, `LocalMP3Path`, `ReadScript`, `PrintResult`.
+  - `preview.go`: `PreviewFile` for `scriptcast parse`.
+  - `pipeline_test.go`.
+- New `cmd/scriptcast/run.go`: the `run` and `parse` commands, the Google connector (checks client and token offline, then refreshes once before the first voiceover) and the delivery senders.
+- New `cmd/scriptcast/run_test.go`: end-to-end tests against all four fakes, and the SIGTERM test (re-runs the test binary as the real `scriptcast` through `TestMain`).
+- `internal/deliver/deliver.go`: `StatusSkipped` and `Deliverer.NoOpen` for `run --no-open`.
+- `cmd/scriptcast/app.go`: `run` and `parse` wired in; `notBuilt` removed. `cli_test.go`: the not-built test removed.
+- New `examples/Sample Episode.txt`: every header key filled. The WhatsApp number is `+12025550143`, from the 555-01xx range set aside for fiction, so running the sample in Cloud API mode never messages a real person (Phase 2's concern).
+
+**Tests run**
+- `gofmt -l .`: clean. `go vet ./...`: clean for linux/amd64 and darwin/arm64.
+- `go test ./...` and `go test -race ./...`: pass. 249 top-level tests pass (17 new). The 6 opt-in live tests are skipped.
+- "Done when":
+  - `TestRunEndToEnd` runs the CLI against fake ElevenLabs, Google, WhatsApp and SMTP and checks:
+    - Every step event in order, and the estimate line.
+    - Voice resolved by name; no `language_code` sent to multilingual v2.
+    - The local MP3 is valid and identical to the uploaded one.
+    - One Drive folder holding the MP3 and the exact script bytes.
+    - Link sharing for WhatsApp; a Drive invite (not a silent share) for the email.
+    - A WhatsApp template with the title and link.
+    - Deliveries reported; no secret in any output.
+  - `TestRunSIGTERMDuringTTS` runs the real binary with a fake TTS that never answers and sends SIGTERM mid-request. The process exits 1 in about 1 ms with `{"type":"error","job":0,"step":"tts","message":"Cancelled"}` then `done ok:false`.
+- Other coverage:
+  - Two runs of the same title give one folder and 2 revisions per file.
+  - A batch with an unknown voice and a missing file: the others finish, failed scripts spend no credits, later steps are marked skipped, exit 1.
+  - A revoked Google token is caught at parse, before any TTS call.
+  - No ElevenLabs key or no Google token: exit 2 with `eleven_auth` / `google_not_connected`.
+  - A missing WhatsApp token fails only the script with WhatsApp recipients.
+  - `--voice`, `--model`, `--whatsapp` and `--email` override the header; click-to-chat opens; SMTP mode shares in the Drive step with no invite.
+  - `--no-open` and an empty `--email=`.
+  - A delivery failure: exit 1, a deliver error with its code, and the result still carries the folder.
+  - Dry run with and without a key; human output; usage errors; `parse` for several files (JSON and human).
+  - `SafeFileName` (slashes, `..`, control characters, Bengali, the 200-byte cap); the local path never leaves the script's folder; estimate formatting; the sample parses with no warnings; atomic MP3 write.
+- Smoke test of the built binary (scratch config): `parse "examples/Sample Episode.txt"` and `run --dry-run` on a copy work with no key and no network.
+
+**Assumptions** (additive contract details, as approved)
+- `run`:
+  - Flags may come after files.
+  - `--whatsapp` and `--email` take comma lists, may repeat, and replace the header lists for every script when given, even when empty.
+  - `--dry-run` parses, checks recipients, resolves voice and model and shows the estimate; tts, drive and deliver are `skipped` with "dry run". Nothing is spent, written, uploaded or sent. Without a key it warns and skips the voice and credits checks.
+  - `--no-open` reports click-to-chat recipients as status `skipped` (new value), with the wa.me link in `detail`.
+- Precedence: voice is `--voice`, then the header, then the `eleven_voice` setting (a fallback for headless use); none is a `voice_not_found` error. Model is `--model`, then the header, then `eleven_model`.
+- Everything that could stop a script happens in the parse step, before credits are spent: file read, header, recipients, delivery setup for the channels that script uses, model check against `/v1/models`, voice resolution, credits, and a Google token check that may refresh. So a voice typo or an expired Google connection fails at parse with its code. The plan put voice resolution in step 2; it moved earlier so dry runs can check it.
+- Upfront (exit 2, before any script):
+  - No ElevenLabs key (`eleven_auth`).
+  - No Google OAuth client or no stored token (`google_not_connected`).
+  - A bad base URL in the environment.
+  - Missing WhatsApp or SMTP setup is not upfront; it fails only the scripts that need it.
+- Events per script (`job` = position in the file list):
+  - Steps go `running` then `done`, `failed` or `skipped`.
+  - tts progress is "Request n of N" at (n−1)/N. drive progress is "Uploading <name>" by bytes over both files.
+  - A failed step emits `{"type":"error","job","step","code","message"}`, and each later step is `skipped`. A failed delivery emits one error per recipient (`step: deliver`, its code).
+  - Cancel gives the message "Cancelled" and no code.
+- `result` events:
+  - One per script that got past parse, emitted last for that script.
+  - Data adds `file`, `ok`, `dry_run`, `voice`, `voice_id`, `model`, `requests`, `credits_left`, `character_cost`, `folder_id`, `folder_created` and `sharing` to the contract's `title`, `folder_url`, `mp3_path`, `characters` and `deliveries`.
+  - `sharing` lists the Drive step's grants plus each email that got a Drive invite, so the GUI can show what was shared (security checklist).
+  - Scripts that fail at parse get no result.
+- `parse` accepts several files (one `result` per file with its `job`; an `error` with `step: parse` for a bad one). Exit is 1 when any fails. Preview data: `file`, `title`, `has_header`, `voice`, `model`, `language`, `effective_model`, `effective_voice`, `whatsapp` and `email` (as written, for prefilling), `characters`, `requests` (offline, 5,000-character chunks), `mp3_path`, `warnings` (header warnings, invalid recipients, no voice).
+- Exit codes: 0 when every script succeeded (an opened or skipped click-to-chat counts as success). 1 when any failed or the run was cancelled.
+- Local files and uploads:
+  - The local MP3 is `<SafeFileName(title)>.mp3` next to the script, written atomically, 0644, overwriting the previous run's. If it cannot be saved, a warning, and it is still uploaded.
+  - Drive names are the raw title plus `.mp3` and `.txt`; the `.txt` is the original file's bytes.
+  - `SafeFileName` turns `/`, `\` and `:` into `-` and control characters into spaces, collapses spaces, strips leading dots, caps at 200 bytes, and falls back to `voiceover`.
+- Credits: a warning when the script has more characters than credits left (flash models cost less, so it is not an error). A log line when ElevenLabs' `character-cost` differs from the code-point count (the Phase 3 hand-off).
+- Sharing failures after upload are warnings; deliveries still go out.
+- Not done: the rerun cache (open decision, not in v1).
+
+**PLAN.md edits**
+- Core CLI contract: `parse FILE… [--json]`, one result per file.

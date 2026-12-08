@@ -213,7 +213,7 @@ The `scriptcast` binary is the only thing that touches the network or the keycha
 | Command | Purpose |
 |---|---|
 | `scriptcast run [--voice V] [--model M] [--whatsapp N,…] [--email A,…] [--dry-run] [--no-open] [--json] FILE…` | Run the pipeline on one or more scripts |
-| `scriptcast parse FILE --json` | Title, header values, characters, request count, warnings (GUI preview) |
+| `scriptcast parse FILE… [--json]` | Title, header values, characters, request count, warnings (GUI preview); one result per file |
 | `scriptcast voices --json` · `models --json` · `quota --json` | Fill the pickers and the credits line |
 | `scriptcast auth google [--client-json PATH] [--json]` · `auth google --logout` | Connect or disconnect Drive |
 | `scriptcast status --json` | What is connected, secrets backend, version |
