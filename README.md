@@ -18,6 +18,24 @@ My Drive (or the folder set as drive_parent_folder)/
 
 Client names match ignoring case and extra spaces, so "acme media" reuses "Acme Media". Title folders made before client folders existed stay where they are; a run that creates the new `<client>/<title>` folder says so, because its link is new.
 
+## Screenshots
+
+After a run, on macOS (left) and Linux (right): the steps, the title folder's link, and who it went to.
+
+<p>
+  <img src="docs/screenshots/macos-main.png" alt="Scriptcast on macOS after a run: script list, client Acme Media, the four steps done, and the Drive folder link sent by WhatsApp and email" width="420">
+  <img src="docs/screenshots/linux-main.png" alt="Scriptcast on Linux after the same run" width="420">
+</p>
+
+Settings → Accounts, where the ElevenLabs key and Google Drive are set up:
+
+<p>
+  <img src="docs/screenshots/macos-settings.png" alt="macOS Settings, Accounts tab: ElevenLabs API key stored in the keychain, Google Drive connected with the built-in OAuth client" width="420">
+  <img src="docs/screenshots/linux-settings.png" alt="Linux Settings, Accounts tab" width="420">
+</p>
+
+The apps draw these themselves with demo data (`--screenshots DIR`); CI makes fresh ones on every push.
+
 ## Install
 
 One command, in Terminal (macOS) or Konsole (Arch Linux):

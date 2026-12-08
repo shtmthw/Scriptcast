@@ -917,3 +917,13 @@ Owner request, not a PLAN.md phase: build the agency's Google OAuth client into 
 - Owner checks: in Google Cloud, the app must be **published** (Audience → In production) with the Drive API enabled, or only listed test users can connect and tokens expire every 7 days. Then, on a clean machine, install v0.1.2 and connect Drive without importing a JSON.
 
 **Release**: Development is fast-forwarded into `main`, which publishes v0.1.2 with the client built in.
+
+## 2026-12-08 · README screenshots · done
+
+Owner request, not a PLAN.md phase. No code change.
+
+- Added a Screenshots section to `README.md`: the main window after a run and Settings → Accounts, macOS and Linux side by side.
+- Images in `docs/screenshots/`, taken from CI run 48071812708 (commit `1eba4d6`), which both apps draw offscreen with demo data (`--screenshots`). The macOS ones were cropped to remove empty space and transparent edges. Local Linux shots were not used: the native run showed the owner's real Google account.
+- Tests: none needed (README and images only).
+
+**Release**: Development is fast-forwarded into `main`, which publishes the next patch release.
