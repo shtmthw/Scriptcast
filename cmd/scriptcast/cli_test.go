@@ -23,6 +23,10 @@ type harness struct {
 	mem   *secrets.Memory
 	store *secrets.Store
 	env   map[string]string
+	// open replaces the browser; tests never open a real one.
+	open func(url string) error
+	// native is the macOS WhatsApp app check; nil means not installed.
+	native func() bool
 }
 
 func newHarness(t *testing.T) *harness {
@@ -34,6 +38,10 @@ func newHarness(t *testing.T) *harness {
 func (h *harness) configPath() string { return filepath.Join(h.dir, "scriptcast", "config.json") }
 
 func (h *harness) run(stdin string, args ...string) (code int, stdout, stderr string) {
+	return h.runCtx(context.Background(), stdin, args...)
+}
+
+func (h *harness) runCtx(ctx context.Context, stdin string, args ...string) (code int, stdout, stderr string) {
 	var out, errb bytes.Buffer
 	a := &app{
 		stdin:       strings.NewReader(stdin),
@@ -42,8 +50,16 @@ func (h *harness) run(stdin string, args ...string) (code int, stdout, stderr st
 		stdinIsTTY:  func() bool { return false },
 		configPath:  func() (string, error) { return h.configPath(), nil },
 		openSecrets: func(context.Context) (*secrets.Store, error) { return h.store, nil },
+		openURL: func(_ context.Context, u string) error {
+			if h.open == nil {
+				h.t.Errorf("a test tried to open a browser at %s", u)
+				return errors.New("no browser in tests")
+			}
+			return h.open(u)
+		},
+		nativeWhatsApp: h.native,
 	}
-	code = a.main(context.Background(), args)
+	code = a.main(ctx, args)
 	return code, out.String(), errb.String()
 }
 
@@ -510,7 +526,7 @@ func TestJSONUsageErrorsAreEvents(t *testing.T) {
 
 func TestCommandsNotBuiltYet(t *testing.T) {
 	h := newHarness(t)
-	for _, cmd := range []string{"run", "parse", "auth", "test"} {
+	for _, cmd := range []string{"run", "parse"} {
 		code, _, errOut := h.run("", cmd)
 		if code != 2 || !strings.Contains(errOut, "not built yet") {
 			t.Errorf("%s: exit %d, stderr %q", cmd, code, errOut)

@@ -129,3 +129,179 @@ One entry per Claude Code session, newest last (see CLAUDE.md).
 
 **PLAN.md edits**
 - "API facts to build against": the `request-id` row now records what the docs show and points to the live test (still marked **verify live**). The `/v1/models`, `/v2/voices` and `/v1/user/subscription` row is updated to the current field names, with links; it is no longer marked verify. A new row records the error-body shape as from memory, marked **verify**.
+
+## 2026-12-08 · Phase 4: Google OAuth and Drive · done (live Google checks are the owner's)
+
+The session hit a usage limit partway through and continued after it reset. This entry replaces the "paused" entry written then.
+
+**Files changed**
+- New `internal/google/`:
+  - `google.go`: endpoints, each overridable by `SCRIPTCAST_GOOGLE_{AUTH,TOKEN,REVOKE,DRIVE,UPLOAD}_URL` (https, or http to loopback only). One HTTP client with TLS 1.2 or newer, timeouts, and no redirects followed. Error types and token redaction (registered values plus Google token shapes).
+  - `oauth.go`: `ParseClientJSON` (Desktop app clients only), `ResolveClient` (imported client first, else the ldflags one), and `Authorize`: listens on 127.0.0.1 on a random port; PKCE S256; random state compared in constant time; `access_type=offline` and `prompt=consent`. It takes one callback, checks the Host header, closes the listener before the code exchange, times out after 5 minutes and stops on cancel. Also `Refresh` and `Revoke`.
+  - `token.go`: `Token` (the `google_token` JSON) and `TokenSource`, which refreshes 2 minutes before expiry and saves the new token. `StaticToken`.
+  - `drive.go`: about.get; find or create a folder (escaped `q`, oldest first, looked up again after a failed create so no duplicate is made); revisions; `SharePlan` and `Share`. Retry rules: rate limits always, 5xx and network failures only on idempotent calls, one refresh after a 401.
+  - `upload.go`: resumable upload (POST for a new file, PATCH for a new revision), resume from 308 `Range`, a status query after a failure, a new session after 404 or 410, a check that the session host is Google's upload host, and an MD5 check.
+  - `publish.go`: `Publish`, the Drive step Phase 6 will call.
+  - Tests: `oauth_test.go`, `token_test.go`, `drive_test.go`, `upload_test.go`, `publish_test.go`, and `live_test.go` (opt-in).
+- New `internal/google/googletest/` (`googletest.go`, `query.go`): a reusable fake of Google OAuth and Drive v3 with a fake browser. It records broken rules: PKCE pair, loopback redirect, `q` escaping, chunk sizes, `supportsAllDrives`, notification parameters. It hides hand-made items from drive.file tokens and injects faults (failures before or after the work, dropped or 503 chunks, expired sessions).
+- New `cmd/scriptcast/google.go` and `google_test.go`: the `auth google` command. `app.go`: `auth` wired in, an `openURL` seam, help updated. `cli_test.go`: a browser seam (a test fails if it would open a real browser), `runCtx`, and `auth` dropped from the not-built test.
+- `internal/secrets/exec.go`: new exported `ChildEnv()`, so the browser opener's environment has no `SCRIPTCAST_SECRET_*` variables.
+
+**Tests run**
+- `gofmt -l .`: clean. `go vet ./...`: clean for linux/amd64 and darwin/arm64. Test binaries for `internal/google` and `cmd/scriptcast` build for darwin.
+- `go test ./...` and `go test -race ./...`: pass. 178 top-level tests pass (58 new). 5 are skipped, all opt-in live tests: the 3 from earlier phases plus `TestLiveTwoRunsSameTitle` and `TestLiveRevokedTokenGivesReauth`.
+- "Done when", mock:
+  - PKCE: `TestAuthorizeVerifiesPKCEAndReturnsTokens` (the fake's token endpoint checks S256(verifier) against the challenge). `TestFakeTokenEndpointChecksPKCEPair` shows the fake refuses a wrong verifier and a `plain` challenge.
+  - State and listener: `TestAuthorizeRejectsWrongState` (no exchange happens). `TestAuthorizeListensOnLoopbackOnly` (reachable on 127.0.0.1, refused on ::1 and on the machine's LAN address). `TestAuthorizeTakesOneCallback`, `TestCallbackHandlerIsSingleUse`, `TestListenerClosedBeforeCodeExchange`. `TestAuthorizeTimesOut` (150 ms in the test; the constant is 5 minutes). `TestAuthorizeStopsOnCancel`.
+  - Tokens: `TestTokenSourceRefreshesBeforeExpiry`. `TestTokenSourceInvalidGrantGivesReauthAndKeepsToken` (exact message, not retried). `TestDrive401RefreshesOnce`. `TestTokenSourceNotConnected`.
+  - Folders: `TestFolderFindOrCreate` (quotes, apostrophes, backslashes, Bengali), `TestQueryString`, `TestFolderMadeByHandIsInvisibleWithDriveFile`, `TestFolderUnderParent`, `TestEnsureFolderNeverDuplicatesAfterAFailedCreate`.
+  - Upload: `TestUploadResumableInChunks`. `TestUploadResumesAfterInterruption` (dropped connection with and without kept bytes, 503, 429). `TestUploadRestartsExpiredSession`. `TestUpload308IsNotARedirect` (a Location header on 308 is not followed). `TestUploadRefusesSessionOnAnotherHost`. `TestUploadChecksChecksum`.
+  - Revisions and sharing: `TestSameNamedFileGetsNewRevision` (POST then PATCH, one file, 2 revisions). `TestShareModesMakeTheRightPermissionCalls` (auto, auto with WhatsApp, anyone_with_link, private). `TestShareReportsEachFailure`.
+  - "Two runs, same title": `TestPublishTwoRunsSameTitle` (one folder, two files, a second revision of each with the right contents).
+- CLI: import and connect (auth_url before result, client ID in config, secret in keychain, token stored, no secret or token in output). Stored client with full access. Human output. No client. Bad client JSON (nothing saved). A denied sign-in keeps the old token. A token Drive rejects is not saved. Browser-open failure gives a warning. Cancel (under 2 s). Logout: revoked; revoke failed but still deleted, with a warning; unreadable token; not connected. Usage errors. The opener gets only the URL in argv and no `SCRIPTCAST_SECRET_*` in env (fake `xdg-open` on PATH).
+- Mutation checks: 24 mutants. 23 were caught: escaping, PKCE, state check, loopback bind, single use, closing before the exchange, invalid_grant mapping, refresh leeway, resume status query, following redirects, notification parameters (2), revisions, re-checking after a failed create, retrying 5xx on create, redaction, session host, resuming after 429, scope check, timeout, deleting on logout after a failed revoke, saving a token before the Drive check, opener env filtering. One survived, and it changes nothing: removing the extra redaction registration of an imported client secret, because the same secret is registered again a few lines later.
+- Not run (owner checks): `TestLiveTwoRunsSameTitle`, `TestLiveRevokedTokenGivesReauth`, and `scriptcast auth google` against real Google.
+
+**Verify rows (Google)**
+- Confirmed in Google's docs (Dec 8, 2026):
+  - Endpoints: auth, token, revoke.
+  - Loopback `127.0.0.1:<port>` for Desktop app clients (deprecated only for Android, iOS and Chrome). PKCE S256, verifier 43 to 128 characters.
+  - Uploads: simple and multipart at 5 MB or less, resumable above. Session URI in `Location`, valid for a week. Chunks are multiples of 256 KiB. 308 has `Range` and no `Location`. Status query `bytes */TOTAL`; 404 means restart. A new revision is PATCH on `/upload/drive/v3/files/{id}`.
+  - `supportsAllDrives=true` is required on files.* and permissions.*. `about.get` needs `fields`. `sendNotificationEmail` defaults to true for users and is not allowed for `anyone`.
+- Still **verify live**:
+  - The revoke token sent in the form body (the docs' sample uses the query string).
+  - The `'root' in parents` alias.
+  - drive.file on shared-drive items (the docs don't say).
+  - Sharing with an address that has no Google account needs notification. This is from memory and the fake models it.
+
+**Assumptions**
+- `auth google --json` result data: `{"connected":true,"email":"…","name":"…","scope":"drive.file"|"drive","client":"imported"|"built_in"}`. Events, in order: a `log` (import only), `auth_url`, possibly a `warning` (browser didn't open), `result`, `done`.
+- `auth google --logout --json` result data: `{"connected":false,"was_connected":bool,"revoked":bool,"revoke_error":"…"}` (`revoke_error` only when the revoke failed). The exit code is 0 whenever the token was deleted locally; a failed revoke adds a `warning` that names https://myaccount.google.com/connections. `--json` is accepted together with `--logout`; the contract line shows `--json` only on the connect form. **Owner to confirm.**
+- Exit codes: no OAuth client, a bad or missing client JSON, or a bad endpoint override → 2. Sign-in timeout, denial, state mismatch, network errors or cancel → 1. Error codes come from the Drive call (`drive_error`, `google_reauth`) and are empty for sign-in failures, which have no button.
+- The OAuth client ID necessarily appears in the sign-in URL (the `auth_url` event and the opener's argv); OAuth requires it, and Google treats it as public. The client secret never appears in argv, events, logs, the config file or test fixtures (tests use obviously fake values).
+- `invalid_grant` keeps the stored token, so every call gives `google_reauth` until the user reconnects (reconnecting replaces it). The prompt's line on this was cut off.
+- The token is saved only after Drive `about.get` accepts it. A failed sign-in leaves the previous token in place. If the Google scope that comes back doesn't include Drive (box unticked), or there is no refresh token, sign-in fails. A stored token from a different OAuth client gives `google_reauth`.
+- Share modes:
+  - `auto`: viewer per email, plus anyone-with-link when there is a WhatsApp recipient.
+  - `anyone_with_link`: viewer per email plus the link.
+  - `private`: no permission calls, and nothing removed.
+  - Link sharing uses `allowFileDiscovery=false`. Users are added with `sendNotificationEmail=false`; Phase 5 owns invites. Until then, sharing with an address that has no Google account fails, reported per recipient.
+  - Permissions go on the folder only; files inherit them.
+- Drive:
+  - Every call sends `supportsAllDrives=true` (and list calls `includeItemsFromAllDrives=true`). No parent means `'root' in parents` for search and no `parents` on create.
+  - Duplicates: the oldest folder or file of a name is reused, with a log line.
+  - Chunks are 8 MiB, so a 10-minute MP3 takes 2 requests. At most 4 retries, with backoff of 1, 2, 4 and 8 s or Retry-After (capped at 60 s). Up to 2 new sessions per file.
+  - `Publish` returns the result along with the error when only sharing failed.
+- Logout makes one revoke retry at most (the user is waiting), and deletes the token even if cancelled.
+
+**PLAN.md edits**
+- "API facts to build against":
+  - The endpoints/loopback/PKCE row is confirmed, linked and no longer marked verify.
+  - New revoke row (**verify live**).
+  - The upload row is confirmed and expanded (session, chunks, 308, status query, PATCH for revisions), with links.
+  - New row for about.get `fields`, `q` escaping, `sendNotificationEmail`/`allowFileDiscovery` rules and `supportsAllDrives` (confirmed).
+  - New row for the `'root'` alias and non-Google sharing (**verify live**, from memory).
+- "Open decisions": the shared-drive line now says what is and isn't documented, and how to test it live.
+- "Sources": three Google links added.
+
+## 2026-12-08 · Phase 5: delivery · done (live Meta check is the owner's)
+
+The owner asked for Phases 5 to 10 in one session. CLAUDE.md allows one phase per session, so only Phase 5 was built. Phase 4 was finished but not committed when this session started, so its changes share the working tree with Phase 5's.
+
+**Decisions asked and answered this session**
+- `test whatsapp` and `test email` take `--json` (CLI contract change, approved).
+- `share_mode=private` with `email_mode=drive_invite`: email recipients fail with a reason and no invite is sent.
+- `wa_template=hello_world` is sent with no variables, so the live check works before `voiceover_ready` is approved.
+
+**Files changed**
+- New `internal/deliver/`:
+  - `phone.go`: `NormalizePhone(input, defaultCC)` returns E.164 (`+8801712345678`) or a `*PhoneError` (`phone_invalid`).
+  - `recipients.go`: `ParseEmail`, `ParseRecipients` (removes repeats, lists every invalid recipient), `RecipientsError`.
+  - `clicktochat.go`: `ChatLink` (`https://wa.me/<digits>?text=…` or `whatsapp://send?phone=…&text=…`) and `Render` (`{title}`, `{link}`).
+  - `whatsapp.go`: Cloud API client `NewCloudAPI` / `SendTemplate`, `WhatsAppError` with code mapping, `SetupError`. Base URL from `SCRIPTCAST_WHATSAPP_BASE_URL` (default `https://graph.facebook.com`; https, or http to loopback only). TLS 1.2+, timeouts, no redirects, token redaction.
+  - `smtp.go`: `NewSMTP` / `SendAll`. STARTTLS, or implicit TLS on port 465. PLAIN or LOGIN. 7-bit MIME (RFC 2047 subject, quoted-printable UTF-8 body). `SMTPError` with code mapping.
+  - `deliver.go`: `Deliverer.Deliver(ctx, Job) []Delivery`, `Settings`/`SettingsFrom`, `DriveStepEmails`, `Subject`, `ErrorCode`.
+  - Tests: `phone_test.go`, `recipients_test.go`, `whatsapp_test.go`, `smtp_test.go`, `deliver_test.go`, `live_test.go` (opt-in).
+- New `internal/deliver/watest/`: a fake Cloud API send endpoint. It checks the token, phone number ID, version, template name, language and variable count, and the test-number allow list. It records broken rules (a `to` without +, a token in the URL, non-template messages, line breaks in variables) and injects faults (before or after acceptance, dropped connections).
+- New `internal/deliver/smtptest/`: a fake SMTP server on 127.0.0.1 with STARTTLS or implicit TLS (throwaway certificate), AUTH PLAIN/LOGIN and rejected recipients. It records broken rules: AUTH or MAIL before an offered STARTTLS, 8-bit data, bare LF, lines over 998, missing headers.
+- `internal/google/drive.go`: new `Drive.Invite(ctx, fileID, email, message)`, a reader permission with `sendNotificationEmail=true` and `emailMessage`. Only rate limits are retried. New `internal/google/invite_test.go`.
+- `internal/google/googletest/googletest.go`: records `emailMessage` per permission and every notification sent (`Invites()`).
+- New `cmd/scriptcast/deliver.go` and `deliver_test.go`: the `test whatsapp|email` commands.
+- `cmd/scriptcast/app.go`: `test` is wired in and in help; new `nativeWhatsApp` seam (macOS WhatsApp app check).
+- `cmd/scriptcast/google.go`: `openBrowser` also accepts `whatsapp://send?` links, on macOS only.
+- `cmd/scriptcast/cli_test.go`: `native` seam in the harness; `test` dropped from the not-built test.
+
+**Tests run**
+- `gofmt -l .`: clean. `go vet ./...`: clean for linux/amd64, linux/arm64, darwin/arm64, darwin/amd64. Test binaries for `internal/deliver` and `cmd/scriptcast` build for darwin/arm64 and darwin/amd64.
+- `go test ./...` and `go test -race ./...`: pass. 232 top-level tests pass (54 new). 6 are skipped, all opt-in live tests: the 5 from earlier phases plus `TestLiveWhatsAppTemplate`.
+- "Done when", unit: `TestNormalizePhone` covers:
+  - `+880…`: plain; with spaces, hyphens, dots and brackets; fullwidth +.
+  - `00880…`: plain and spaced.
+  - `017…`: with default codes `880`, `+880` and ` 880 `, and without one (error).
+  - A `+` number is never changed by a default code.
+  - Bengali and Devanagari digits, a copied direction mark, `(0)` after the country code, UK/US/Niue numbers.
+  - Refusals: bare digits, letters, a second +, a country code starting with 0, too short, too long, bad default codes.
+  - `TestLeadingZeroWithoutCountryCodeSaysSo` checks the exact message. `TestDigitValueCoversEveryScript` checks every Unicode Nd digit.
+- Other coverage:
+  - Cloud API: request shape; variables cleaned of line breaks, tabs and space runs; `hello_world` without variables; error-code mapping for 12 cases.
+  - Retries: 130429, a bare 429 with Retry-After, and 131056 (waits of 2 s, 7 s, 8 s). It gives up after 4 attempts. A 500/502 after acceptance, a dropped connection, or a lost answer is never retried, and says "may or may not have been sent". A refused connection says "Nothing was sent".
+  - Token redaction (registered value and `EAA…` shape), no redirects followed, cancel during backoff returns in under 2 s.
+  - SMTP: STARTTLS with PLAIN; implicit TLS with LOGIN; one connection for several recipients, each seeing only their own address; Bengali/Hindi subject and body round-trip; dot-stuffing. A wrong password gives `smtp_auth` with a single sign-in attempt per batch; 530 gives `smtp_auth`. A rejected recipient doesn't stop the others. Plaintext is refused to a non-loopback host and allowed to loopback. An untrusted certificate is refused. Header injection through the subject or address is impossible. Unreachable server; cancel.
+  - Drive invite: one notification per address, including a non-Google address. 429 and 403 rate limits are retried; a 503 after the work is not (no second email). 401 gives `google_reauth`.
+  - Orchestrator: default modes (click-to-chat plus invite), the native macOS link, an opener failure that puts the link in the message, cloud_api plus SMTP end to end against both fakes, failures keeping their codes without stopping others, invite errors keeping `google_reauth`, private mode sending no invites, senders not set up, cancel, and invites through the real `google.Drive` against the fake Google.
+  - CLI: `test whatsapp` (cloud_api JSON and human output, 5 error cases with exit codes and GUI codes, bad numbers, click-to-chat with wa.me and whatsapp:// links, opener failure), `test email` (JSON and human, 5 error cases), usage errors, help. No token or password appears in any output.
+- Mutation checks: 24 mutants, all caught. They covered: keeping the trunk 0; accepting bare digits; keeping 00; `to` without +; retrying 5xx; retrying network errors; no token redaction (caught only after adding `TestCloudAPIRedactsTheStoredToken`); dropping rate-limit retries; dropping a template code; + for spaces in links; two-pass render; variables for hello_world; raw variables; no STARTTLS requirement; skipping STARTTLS; a raw subject; an 8-bit body; invites in private mode; the Drive step sharing in invite mode; retrying invites; invites without notification; one sign-in per mail; no `smtp_auth` code; `test email` ignoring the mode.
+- Smoke test of the built binary with a scratch `XDG_CONFIG_HOME`:
+  - `test whatsapp 01712345678 --json` without a default code: `phone_invalid`, exit 2.
+  - `test email` in drive_invite mode: exit 2.
+  - cloud_api against a closed port: exit 1, "Nothing was sent".
+  - An http base URL to a non-loopback host: exit 2, naming the variable.
+  - Nothing was opened, sent or stored in the keyring.
+- Not run (owner checks): `TestLiveWhatsAppTemplate` and `scriptcast test whatsapp` against Meta's test number; `scriptcast test email` against a real SMTP server; click-to-chat opening WhatsApp Web (Arch) and the WhatsApp app (Mac); a Drive invite email arriving.
+
+**Verify rows (Meta)**
+- Confirmed in Meta's docs (Dec 8, 2026):
+  - Endpoint, Bearer auth and request body.
+  - `to` takes + and the country code (without +, Meta prepends the business number's code).
+  - Success body (accepted is not delivered), error body (`code`, `error_data.details`, `fbtrace_id`; `error_subcode` deprecated) and the error-code meanings and retry advice used above.
+  - The send-messages examples now use `v27.0`; the default stays `v26.0`, a setting.
+- Still **verify live**: 131030 (test-number allow list) and `hello_world` being `en_US` with no variables. Both are from memory and not on the fetched pages.
+
+**Assumptions**
+- Phone normalising:
+  - `+`, then `00`, then a leading `0` with `default_country_code`. The trunk 0 is dropped, which is right for Bangladesh, India, the UK and most countries, but not Italy, where the 0 stays in international form.
+  - A number with none of these is refused rather than guessed. 7 to 15 digits after the +. No per-country table.
+  - Separators are ignored: spaces, any dash, `.`, `/`, brackets, `(0)`, direction marks. Digits in any script count.
+  - Repeats are dropped by E.164; emails by case-insensitive address. `ParseRecipients` lists every invalid one; its code is `phone_invalid` if a number is among them.
+- Email addresses: `Name <a@b>` is accepted and reduced to the address. IP-literal domains and line breaks are refused. There is no `email_invalid` code (no schema change), so a bad address has no GUI code.
+- Delivery results:
+  - `Delivery{channel, to, status, detail}` is exactly the contract's `deliveries` item. `Code` is not serialised; Phase 6 should emit an `error` event (`step: deliver`, the code) for each failed delivery.
+  - `detail` is the `wamid` for Cloud API sends, "Drive share invite" or "SMTP" for email, and a press-Send hint for opened chats.
+  - A failed click-to-chat open puts the link in `detail` so the user can open it by hand.
+- Email:
+  - `drive_invite` (default): the Drive step must not share with emails; Phase 6 passes `DriveStepEmails(email_mode, emails)` to `PublishRequest.Emails`. The delivery step's invite adds each viewer with Google's notification, with the rendered `message_template` as `emailMessage`. This also reaches addresses with no Google account.
+  - `smtp`: the Drive step shares (no notification), then SMTP sends one email per recipient over one connection.
+  - Subject: `Voiceover ready: <title>`. Body: the rendered `message_template`.
+  - `smtp_from` may be `Name <addr>`; empty means `smtp_user`. Port 465 means implicit TLS; any other port needs STARTTLS unless the host is loopback.
+- WhatsApp:
+  - Cloud API sends always use a template; `title` and `link` are `{{1}}` and `{{2}}`, with whitespace runs collapsed.
+  - The macOS app check looks in `/Applications` and `~/Applications`. Linux always uses wa.me.
+  - Link text is percent-encoded with `%20` for spaces.
+- `test` commands use the configured mode:
+  - `test whatsapp` in click_to_chat opens WhatsApp with the rendered message (title "Scriptcast test", link `https://drive.google.com/drive/my-drive`); in cloud_api it sends the template.
+  - `test email` needs `email_mode=smtp`; in drive_invite mode it exits 2 and says why.
+  - Exit codes: 0 sent or opened. 1 send failed, with an error event carrying `whatsapp_auth`, `whatsapp_template`, `phone_invalid`, `smtp_auth` or no code. 2 for usage, config or missing setup: a bad number (`phone_invalid`), no token or phone number ID (`whatsapp_auth`), no SMTP host, From or password (`smtp_auth`), a bad base URL.
+- Missing settings map to `whatsapp_auth` and `smtp_auth` (not only bad credentials), because those buttons open the right Settings tab.
+- Retries:
+  - Cloud API: only the codes Meta says to retry, plus a bare 429; 3 retries with waits of 2, 4 and 8 s or Retry-After (capped at 60 s).
+  - Drive invite: only rate limits.
+  - SMTP: none. One 2-minute deadline per session, and cancel closes the connection.
+- Not done: the Cloud API's URL-button template variant from the WhatsApp section; webhooks (so "sent" means accepted by Meta).
+
+**PLAN.md edits**
+- Core CLI contract: the `test` row now reads `test whatsapp NUMBER [--json]` · `test email ADDRESS [--json]`, "through the configured mode" (approved this session).
+- API facts:
+  - New Meta row for the endpoint, body and success shape (confirmed; notes v27.0 in the examples).
+  - New Meta row for the error body, code mapping and retry list (confirmed).
+  - New Meta row for 131030 and `hello_world`/`en_US` (**verify live**).
+- Sources: Meta error codes and template fundamentals links.

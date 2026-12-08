@@ -29,6 +29,12 @@ type app struct {
 	stdinIsTTY  func() bool
 	configPath  func() (string, error)
 	openSecrets func(ctx context.Context) (*secrets.Store, error)
+	// openURL opens a web link in the user's browser, or a whatsapp://
+	// link in the macOS WhatsApp app.
+	openURL func(ctx context.Context, url string) error
+	// nativeWhatsApp reports whether the macOS WhatsApp app is installed;
+	// nil means no.
+	nativeWhatsApp func() bool
 }
 
 func newApp(stdin *os.File, stdout, stderr io.Writer) *app {
@@ -48,6 +54,8 @@ func newApp(stdin *os.File, stdout, stderr io.Writer) *app {
 			}
 			return secrets.Open(ctx, secrets.Options{FallbackDir: dir})
 		},
+		openURL:        openBrowser,
+		nativeWhatsApp: macWhatsAppInstalled,
 	}
 }
 
@@ -68,8 +76,8 @@ func commands() []command {
 		{"voices", "scriptcast voices [--json]", cmdVoices},
 		{"models", "scriptcast models [--json]", cmdModels},
 		{"quota", "scriptcast quota [--json]", cmdQuota},
-		{"auth", "", notBuilt("auth", 4)},
-		{"test", "", notBuilt("test", 5)},
+		{"auth", authGoogleUsage, cmdAuth},
+		{"test", testUsage, cmdTest},
 	}
 }
 
@@ -100,7 +108,7 @@ func (a *app) usage(w io.Writer) {
 			b.WriteString("  " + c.usage + "\n")
 		}
 	}
-	b.WriteString("\nNot built yet: run, parse, auth, test.\n")
+	b.WriteString("\nNot built yet: run, parse.\n")
 	b.WriteString("\nSecret names: " + strings.Join(secrets.Names(), ", ") + "\n")
 	b.WriteString("Settings: scriptcast config show\n")
 	b.WriteString("With --json, stdout carries one JSON event per line and logs go to stderr.\n")

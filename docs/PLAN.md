@@ -196,9 +196,15 @@ These facts were checked against vendor docs on the date above. Rows marked **ve
 | ElevenLabs | Error bodies look like `{"detail":{"status":"quota_exceeded","message":"…"}}` (also `invalid_api_key`, `missing_permissions`, `voice_not_found`); newer ones may use `code` instead of `status`. The API reference documents only 422 validation errors, so the client parses both shapes, plain `detail` text and FastAPI lists. **verify** on a live error | From memory |
 | Google | Apps in Testing: refresh tokens expire 7 days after consent; at most 100 test users. | [Production readiness](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview) |
 | Google | `drive.file` is a recommended non-sensitive scope covering files the app creates or opens. Unverified warnings apply to sensitive and restricted scopes. | [Drive auth](https://developers.google.com/drive/about-auth) |
-| Google | Endpoints: `accounts.google.com/o/oauth2/v2/auth`, `oauth2.googleapis.com/token`, `oauth2.googleapis.com/revoke`. Desktop clients use a loopback redirect plus PKCE. **verify** | Google OAuth for installed apps |
-| Google | Drive v3: multipart upload is for files up to 5 MB; use resumable above that. A 10-minute MP3 at 128 kbps is 9.6 MB. **verify** | Drive upload guide |
+| Google | Endpoints: `accounts.google.com/o/oauth2/v2/auth`, `oauth2.googleapis.com/token`, `oauth2.googleapis.com/revoke`. Desktop clients use a loopback redirect `http://127.0.0.1:<port>` (deprecated only for Android, iOS and Chrome clients) plus PKCE: `S256` or `plain`, verifier 43 to 128 characters. `client_secret` is marked optional; the core sends it when it has one. A refresh answer may omit `refresh_token`. `invalid_grant` means re-consent. Checked Dec 8, 2026. | [OAuth for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app) |
+| Google | Revoke takes the token as a parameter (the doc's sample puts it in the query); the core sends it in the form body so it stays out of URLs. 200 means revoked, 400 an error. Revoking one token removes the project's whole grant for that user. **verify live** with `TestLiveRevokedTokenGivesReauth` (Phase 4) | [OAuth for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app) |
+| Google | Drive v3: simple and multipart uploads are for files of 5 MB or less; resumable above that (the core always uses resumable). A 10-minute MP3 at 128 kbps is 9.6 MB. The session URI comes back in `Location` and lasts a week. Chunks are multiples of 256 KiB. `308 Resume Incomplete` has a `Range` header and no `Location`, so it is not a redirect. After an interruption, `PUT` with `Content-Range: bytes */TOTAL` asks for the status; 404 means start again. A new revision is `PATCH /upload/drive/v3/files/{id}?uploadType=resumable`. Checked Dec 8, 2026. | [Upload file data](https://developers.google.com/workspace/drive/api/guides/manage-uploads), [files.update](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update) |
+| Google | `about.get` requires `fields`. In `q`, escape `'` as `\'` and `\` as `\\`. `permissions.create`: `sendNotificationEmail` defaults to true for users and groups and is not allowed for `anyone`; `allowFileDiscovery` applies only to `anyone`/`domain`. `supportsAllDrives=true` is required on files.* and permissions.* for shared-drive items; the core sends it on every call. Checked Dec 8, 2026. | [about.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/about/get), [Search terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms), [permissions.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/create), [Shared drives](https://developers.google.com/workspace/drive/api/guides/enable-shareddrives) |
+| Google | The `'root' in parents` alias for the My Drive root is not in the current search docs. Sharing with an address that has no Google account fails unless a notification email is sent (`invalidSharingRequest`). **verify live** (both from memory; the first is covered by `TestLiveTwoRunsSameTitle`) | From memory |
 | Meta | Template-only outside the 24-hour window, + country code in `to`, per-message billing: see the WhatsApp section. | [Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) |
+| Meta | `POST https://graph.facebook.com/<version>/<phone-number-id>/messages`, `Authorization: Bearer <token>`, JSON body with `messaging_product`, `recipient_type: individual`, `to`, `type: template`, `template.name`, `template.language.code`, `template.components[].parameters[]` (`type: text`, positional). Success: `contacts[].input`/`wa_id` and `messages[].id` (`wamid…`), plus `message_status` only for paced templates; it means accepted, not delivered (delivery comes by webhook). The send-messages examples now use `v27.0`; the core's default stays `v26.0` (a setting). Checked Dec 8, 2026. | [Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages), [Template fundamentals](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/overview) |
+| Meta | Errors: `{"error":{"message","type","code","error_data":{"details"},"fbtrace_id"}}`; build on `code` (`error_subcode` is deprecated). Codes the core maps: 0, 3, 10, 190, 200–299, 131005, 131045, 133010 and 100 "does not exist" → `whatsapp_auth`; 132000, 132001, 132005, 132007, 132012, 132015, 132016 → `whatsapp_template`; 131021 → `phone_invalid`. Docs say retry 4, 80007, 130429, 131000, 131056 (the core retries these and a bare 429, 3 times); nothing else is retried, since a lost answer may mean the message went out. Checked Dec 8, 2026. | [Error codes](https://developers.facebook.com/documentation/business-messaging/whatsapp/support/error-codes) |
+| Meta | Test numbers: 131030 "Recipient phone number not in allowed list" for numbers not added in the App Dashboard, and the sample `hello_world` template is language `en_US` with no variables. Neither is on the pages above. **verify live** with `TestLiveWhatsAppTemplate` (Phase 5) | From memory |
 
 ## Core CLI contract
 
@@ -213,7 +219,7 @@ The `scriptcast` binary is the only thing that touches the network or the keycha
 | `scriptcast status --json` | What is connected, secrets backend, version |
 | `scriptcast secret set NAME` (value on stdin) · `secret delete NAME` | The only way GUIs write secrets |
 | `scriptcast config show --json` · `config set key=value …` | Non-secret settings |
-| `scriptcast test whatsapp NUMBER` · `test email ADDRESS` | Send a test message |
+| `scriptcast test whatsapp NUMBER [--json]` · `test email ADDRESS [--json]` | Send a test message through the configured mode |
 | `scriptcast version` | Version and commit |
 
 Exit codes: `0` all scripts succeeded, `1` at least one failed, `2` usage or config error. SIGTERM cancels cleanly within 2 seconds (the GUI Cancel button).
@@ -424,7 +430,7 @@ The biggest schedule risk is outside the code: Google app publishing and Meta bu
 - Final app name ("Scriptcast" is a placeholder).
 - Whose Google Cloud and Meta accounts: yours or the agency's. Agency-owned keeps working if you move on, and it is their data.
 - Default country code: set `880` out of the box, or leave it empty and require it in Settings.
-- Should files go to a Shared Drive the whole team sees? `drive.file` works there with `supportsAllDrives=true`. **verify**
+- Should files go to a Shared Drive the whole team sees? The core sends `supportsAllDrives=true` everywhere (required for shared-drive items), but Google's docs do not say `drive.file` reaches shared-drive folders the app did not create. **verify live** with `SCRIPTCAST_LIVE_DRIVE_PARENT` set to a shared-drive folder before choosing this.
 - Rerun cache: build it in v1 or later.
 
 ## Sources
@@ -434,6 +440,11 @@ The biggest schedule risk is outside the code: Google app publishing and Meta bu
 - [ElevenLabs: Stitching multiple requests](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/request-stitching)
 - [Google: OAuth production readiness](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview)
 - [Google: Drive API scopes](https://developers.google.com/drive/about-auth)
+- [Google: OAuth 2.0 for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app)
+- [Google: Drive upload file data](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
+- [Google: Drive shared drives support](https://developers.google.com/workspace/drive/api/guides/enable-shareddrives)
 - [Meta: Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages)
+- [Meta: WhatsApp Cloud API error codes](https://developers.facebook.com/documentation/business-messaging/whatsapp/support/error-codes)
+- [Meta: WhatsApp template fundamentals](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/overview)
 - [Meta: WhatsApp pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing)
 - [Arch wiki: KDE Wallet](https://wiki.archlinux.org/title/KDE_Wallet)

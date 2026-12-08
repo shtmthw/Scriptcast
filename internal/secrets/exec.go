@@ -80,3 +80,8 @@ func scrub(stderr []byte, secrets ...string) string {
 	}
 	return s
 }
+
+// ChildEnv returns this process's environment minus every
+// SCRIPTCAST_SECRET_* variable, for any child process the core starts
+// (such as the browser opener).
+func ChildEnv() []string { return childEnv(os.Environ()) }
