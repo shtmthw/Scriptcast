@@ -873,3 +873,34 @@ Owner requests, not a PLAN.md phase: "merge and finalize, all branches", then an
   - The release is public and not a draft, and tag `v0.1.0` points at `7f50d70`.
   - The real one-liner (`curl … raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh | bash`, into a scratch prefix) downloaded the latest release, checked its SHA-256 and installed v0.1.0 with the LICENSE. Running it again printed "Updated … (was scriptcast v0.1.0 …)". The scratch prefix was then uninstalled.
 - This note is committed to `Development` only. The next merge into `main` publishes `v0.1.1`.
+
+## 2026-12-08 · bugs.txt fixes and v0.1.1 · done (the remaining Mac checks are the owner's)
+
+Owner request, not a PLAN.md phase: fix the bugs in `bugs.txt` (untracked, left as is), test, push both branches and release the next version. No CLI or event-schema change: U+0085 is escaped inside JSON strings, which decode to the same text.
+
+**Fixes**
+- Item 1 (same title in one batch): already refused by Phase 11's guard; confirmed with the bugs.txt repro. New: a script whose local MP3 would be the same file as an earlier one's (compared ignoring case, as a Mac's disk does) fails at parse, before credits. Different titles can share one (`Ep 5/1` and `Ep 5:1` are both `Ep 5-1.mp3`). Not caught: names that differ only by Unicode normalisation (no NFC in the standard library).
+- Item 2 (U+0085): `events.Emit` escapes it as `\u0085` (the Swift half, splitting on `\n` only, was in `d9156d0`).
+- Item 3 (failures outside the core's own handling): both apps now report a run or parse that ends without the core's report (exit 127 missing, 126 cannot start, killed by a signal, no `done` event): an error, running steps marked failed, stderr in the log. A failed status check shows a banner. A cancel the core could not report says "Cancelled.".
+- Item 4 (quitting mid-run): macOS stops the run and Settings cores on `willTerminateNotification` and asks before quitting mid-run (`AppDelegate`); Linux stops them on `aboutToQuit` and on window close (it used to stop only the run).
+- Smaller: macOS shows each result as it arrives; Open…, File→Open (Linux) and drops do nothing during a run; "Connected as" uses the name when Google sends an empty email, else "Connected.". The blocking `readToEnd()`/`waitUntilExit()` were already gone (`d9156d0`).
+
+**Files changed**: `internal/events/events.go`, `events_test.go`, new `fuzz_test.go`; `internal/pipeline/pipeline.go`; `cmd/scriptcast/clients_test.go`; `macos/Sources/{Core,AppState,MainView,ScriptcastApp,Snapshots}.swift`; `linux/scriptcast_gui.py`, `linux/test_gui.py`; `.github/workflows/release.yml`; `docs/PLAN.md`, `README.md`, this log.
+
+**Tests run**
+- Here: `gofmt -l .` empty; `go vet` for linux and darwin; `SCRIPTCAST_REQUIRE_FFMPEG=1 go test -race -count=1 ./...` passes, 287 top-level tests (4 new), 6 opt-in live tests skipped. New: `TestEveryEventIsOneLineForAnySplitter`, `TestRunDuplicateLocalMP3`, `TestRunNextLineCharacterStaysInOneEvent`, `FuzzEmitOneLine` (60 s, about 2M inputs, no failure).
+- Linux GUI, offscreen with the real core: 34 pass (11 new: killed, crashed, missing core, early cancel, batch results, Open during a run, quit and window close stopping cores, `CoreResult` and `connected_message` units, a U+0085 title through the real core).
+- Mutation checks: 4 Go mutants on the MP3 guard, the U+0085 escape, and 13 on the Linux GUI; all caught.
+- The built binary reproduces the bugs.txt cases: "Ep5 Hindi"/"Ep5 English" both titled "Ep 5" fail the second at parse; a U+0085 title splits into valid JSON lines even with Python's `splitlines`.
+- CI on Development, `6fef8c9` (run 48045071410) and `8dc519f` (run 48045700746): every job green, no Swift warnings. The macOS self-test passed 30 of 30 runs with 35 checks each (13 new: U+0085 through parse and a dry run; AppState against stand-in cores that are missing, killed by SIGKILL, crashed without `done`, slow (quit sends SIGTERM, says Cancelled.), a two-result batch (the first result shows while running); Open… during a run; no email from Google).
+- New CI step: the real Keychain round trip (`TestLiveBackend`) in a throwaway default keychain on the macOS runner: passes (backend "the macOS Keychain").
+
+**Still the owner's (need a real Mac or accounts)**
+- WhatsApp with 2 or more numbers and the WhatsApp app: does each chat keep its typed message?
+- Closing the main window: the app keeps running (Window menu reopens it); decide whether it should quit instead.
+- A full run from the app with Connect Google in a real browser, and the five Phase 12 checks.
+- Not handled: Force Quit (SIGKILL) of the app still leaves the core running until its next output write; stopping that needs the core to watch its parent, a contract change to ask about first.
+
+**PLAN.md edits**: parse step (local MP3 clash), CLI contract (no line-breaking characters in `--json` lines), macOS build rules (both apps' failure reporting, quitting, results, Open during a run, "Connected as").
+
+**Release**: Development is fast-forwarded into `main`, which publishes v0.1.1.
