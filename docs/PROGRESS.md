@@ -792,7 +792,7 @@ The first CI runs that compiled Phases 11 and 12's Swift. Branch `client-folders
 - The five Mac checks in PLAN.md "Phase 12" with a real Drive, now on `Development`/`main`.
 - bugs.txt items 3 and 4 and most of the smaller issues are untouched: they are outside Phases 11 and 12. Item 1 was fixed by Phase 11's duplicate-title guard.
 
-## 2026-12-08 · After Phase 12: merge, MIT licence, a release on every merge into main · done (the first public release is the owner's call)
+## 2026-12-08 · After Phase 12: merge, MIT licence, a release on every merge into main · done, v0.1.0 published
 
 Owner requests, not a PLAN.md phase: "merge and finalize, all branches", then an MIT licence and a CI/CD pipeline that releases the next build on every merge into `main`, installable or updatable with one command.
 
@@ -863,3 +863,13 @@ Owner requests, not a PLAN.md phase: "merge and finalize, all branches", then an
 
 **PLAN.md edits**
 - CI section: releases on every push to `main`, the version rule, concurrency, the post-publish installer check, and the installer's update check. Repo layout: `LICENSE`, `scripts/next-version.sh`.
+
+**First release** (the owner chose to publish now, before the five Mac checks)
+- CI on `Development` (`7f50d70`, run 48038830627) was green. Both installer tests printed `Updated … (was scriptcast dev …)`, and the self-test passed 30 times.
+- `main` was fast-forwarded to `7f50d70` and pushed. Run 48039463399 was green in all 7 jobs:
+  - It picked `v0.1.0`, reused the refreshed draft and pointed it at `7f50d70`, rebuilt the assets and published.
+  - Its installer check got `scriptcast v0.1.0 (commit 7f50d708bb3c)` from `releases/latest`.
+- Checked from here:
+  - The release is public and not a draft, and tag `v0.1.0` points at `7f50d70`.
+  - The real one-liner (`curl … raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh | bash`, into a scratch prefix) downloaded the latest release, checked its SHA-256 and installed v0.1.0 with the LICENSE. Running it again printed "Updated … (was scriptcast v0.1.0 …)". The scratch prefix was then uninstalled.
+- This note is committed to `Development` only. The next merge into `main` publishes `v0.1.1`.
