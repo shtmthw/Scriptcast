@@ -216,12 +216,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Checksums
         run: |
-          mkdir assets
-          gh release download "$TAG" -D assets \
+          # Not "assets": the repository has an assets/ folder (icons).
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir"
+          gh release download "$TAG" -D "$dir" --clobber \
             -p Scriptcast-macos.zip -p scriptcast-darwin-universal.tar.gz \
             -p scriptcast-linux-amd64.tar.gz -p scriptcast-linux-arm64.tar.gz
-          (cd assets && sha256sum Scriptcast-macos.zip scriptcast-darwin-universal.tar.gz scriptcast-linux-amd64.tar.gz scriptcast-linux-arm64.tar.gz > SHA256SUMS && cat SHA256SUMS)
-          gh release upload "$TAG" assets/SHA256SUMS --clobber
+          (cd "$dir" && sha256sum Scriptcast-macos.zip scriptcast-darwin-universal.tar.gz scriptcast-linux-amd64.tar.gz scriptcast-linux-arm64.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          gh release upload "$TAG" "$dir/SHA256SUMS" --clobber
       - name: Publish (tags only; manual runs stay drafts)
         if: startsWith(github.ref, 'refs/tags/v')
         run: gh release edit "$TAG" --draft=false --latest

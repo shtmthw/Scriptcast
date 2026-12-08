@@ -124,7 +124,8 @@ download_release() {
 	case "$code" in
 		200) ;;
 		404) return 1 ;;
-		*) die "cannot reach $RELEASE_URL (HTTP ${code:-no answer}); check the internet connection and try again" ;;
+		"") die "no answer from $RELEASE_URL; check the internet connection and try again" ;;
+		*) die "$RELEASE_URL answered HTTP $code; try again later" ;;
 	esac
 	say "Downloading $asset"
 	fetch "$RELEASE_URL/$asset" "$TMP/$asset" || die "cannot download $RELEASE_URL/$asset"
