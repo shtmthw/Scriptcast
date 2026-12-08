@@ -729,3 +729,65 @@ On branch `client-folders`. Not committed or pushed. No Go code changed; no CLI 
 **Next**
 - Push `client-folders` and check every CI job (the macOS job compiles the Swift for the first time), the self-test lines and the Client field in both apps' screenshots.
 - Then the five Mac checks in PLAN.md, and merge into `Development` (PLAN.md: only after Phase 12 passes; never tag from the branch).
+
+## 2026-12-08 · Phase 12: CI on client-folders · done (the five Mac checks with a real Drive are the owner's)
+
+The first CI runs that compiled Phases 11 and 12's Swift. Branch `client-folders`; nothing merged into `Development`, no tag.
+
+**What CI showed**
+- Phase 11, `937772b` (run 48026969840): "failure" only because its macOS job never got a runner. It was cancelled after 15 minutes with no runner, no steps and no log. The Go and Linux GUI jobs passed.
+- Phase 12, `e483f13` (run 48030361443): the Swift compiled with no errors. Then `--selftest` ran for over 4 minutes with no output (it normally takes 2 s), and the run was cancelled. At cleanup only the app was still running, with no core.
+- `6742cd7` and a rerun: the self-test passed in 3 s both times. So the hang was intermittent: 1 in 3 launches.
+- `83def09` (run 48032812533): the self-test ran 30 times, with the unchanged `Core.swift`. Run 2 of 30 hung after 15 of its 22 checks. The last check printed was U+2028; the 100-character name's dry run was next.
+  - Processes: only bash and the app. The core had exited and been reaped.
+  - Thread sample: the main thread was idle in the AppKit event loop, and every worker thread was idle except one.
+  - That one was a Swift worker thread blocked for the whole 3 s sample in `SelfTest.run` → `Core.run` → `-[NSConcreteTask waitUntilExit]` → `CFRunLoopRunSpecific` → `mach_msg`.
+
+**Cause**
+- `Core.run` ended with `p.waitUntilExit()` after several `await`s.
+- `waitUntilExit()` sleeps in the current thread's run loop until the process's exit wakes it. After an `await`, a Swift task can resume on a different worker thread from the one that called `run()`. Then the wakeup did not reach the waiting thread, so it waited forever on a core that had already exited.
+- Not worker-thread starvation: no thread was stuck in `readToEnd()` or a read.
+- The bug predates Phase 12. Phase 12's self-test starts the core about 16 times instead of 6, which made the hang common.
+
+**Fix** (`d9156d0`, `macos/Sources/Core.swift`)
+- `Core.run` waits without holding any thread. The exit status comes from `terminationHandler`.
+- Stdout and stderr are read from `readabilityHandler` callbacks, one `read(2)` per callback, which never blocks.
+- So `waitUntilExit()`, `readToEnd()` in a detached task and `FileHandle.bytes` are gone (the last item under "Smaller issues" in bugs.txt).
+- Stdout is split on `\n` only. `bytes.lines` also split at U+0085, which Go's JSON leaves unescaped, so such an event was dropped (bugs.txt item 2, the Swift half). The Linux app already split on `\n` only.
+- The self-test itself is unchanged; it was not shrunk.
+
+**Files changed** (committed and pushed to `client-folders`: `6742cd7`, `83def09`, `d9156d0`)
+- `macos/Sources/Core.swift`: the fix. New private helpers `PipeReader`, `PipeBytes`, `Pending`.
+- `macos/Sources/Snapshots.swift`: the self-test's output is line-buffered (`setvbuf`), so a killed run keeps its lines.
+- New `scripts/ci-selftest.sh`: runs `--selftest` COUNT times. A run still going after 60 s prints its output, the processes and a `sample` of the app and of any core child, then fails. Any `FAIL` line or non-zero exit also fails.
+- `.github/workflows/release.yml`: the self-test step runs the script 30 times, and the macOS job has `timeout-minutes: 30`.
+- `docs/PLAN.md` (below) and this entry, committed with the merge.
+
+**Tests run**
+- CI run 48033723642 on `d9156d0`: every job green (Go vet and test, Linux GUI tests and screenshots, macOS app build). The release jobs are skipped, as on any push without `[draft release]`.
+  - Self-test: 30 of 30 runs exit 0 with 22 `ok` and 0 `FAIL`, in 0.6 to 0.8 s each (2 to 3 s before the fix).
+  - The installer step's `--selftest` of the installed app: 22 `ok`. The whole log has no `FAIL` line.
+  - The 22 checks include the dry run's client "Self Test", `clients` without Google giving `google_not_connected` (exit 2), 9 client names where `ClientName` and the core agree, and 5 matching checks.
+  - Launch, the installer under `/bin/bash` 3.2, and screenshots pass.
+  - Linux GUI: 23 tests OK (fake core and real core).
+- Screenshots, decoded from the CI log and checked by eye:
+  - macOS, empty main window: the Client section under Scripts, the field with "Client name, e.g. Acme Media", a disabled chevron menu, the caption "The link goes to Drive folder <client> / <title>.", and Check and Run disabled.
+  - macOS, after a run: "Acme Media", the chevron enabled, "Existing client folder.", and the heading "Acme Media / Agentic AI Ep 3 - Tool Calling".
+  - Linux: the same field, caption and heading in both windows.
+- Here: `go vet ./...` and `gofmt -l .` clean; `go test -count=1 ./...` passes (no Go code changed).
+- Swift still compiles only on CI (no toolchain here).
+
+**Assumptions**
+- The 30 self-test runs stay in CI as the guard against this hang. They cost about 30 s per push. Lower the count in `release.yml` if that is too slow.
+- `stdin` (a secret) is still written with `FileHandle.write` before the reads start. It is small (a 64 KiB cap), and the core reads it at once.
+
+**PLAN.md edits**
+- macOS "Build rules": the core is read with `readabilityHandler` and its exit comes from `terminationHandler`, never `waitUntilExit()`, `readToEnd()` or `bytes.lines` from a Swift task (it was `bytes.lines`), with the reason.
+- CI: the self-test runs 30 times through `scripts/ci-selftest.sh`. Repo layout: `scripts/ci-selftest.sh`.
+
+**Merge**
+- At the owner's request, `client-folders` was fast-forwarded into `Development` and `main` after this entry (no merge commit). This happened before the five Mac checks, which PLAN.md lists as part of Phase 12's "Done when".
+
+**Next (owner)**
+- The five Mac checks in PLAN.md "Phase 12" with a real Drive, now on `Development`/`main`.
+- bugs.txt items 3 and 4 and most of the smaller issues are untouched: they are outside Phases 11 and 12. Item 1 was fixed by Phase 11's duplicate-title guard.

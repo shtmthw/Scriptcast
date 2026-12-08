@@ -261,7 +261,7 @@ A native SwiftUI app that builds with the Xcode Command Line Tools alone, so nei
 - No `.xcodeproj`. `scripts/build-macos.sh` runs `swiftc -parse-as-library -O -target <arch>-apple-macos14.0 Sources/*.swift` once per arch and merges with `lipo`, then does the same for the Go core.
 - Bundle: `Scriptcast.app/Contents/MacOS/Scriptcast` (GUI), `Contents/Helpers/scriptcast` (core), `Info.plist`, `Resources/AppIcon.icns`. Sign ad hoc with `codesign --force --deep -s -`. (Changed in Phase 7: `Contents/MacOS/scriptcast` is the same file as `Contents/MacOS/Scriptcast` on the default case-insensitive APFS, so the core overwrote the GUI.)
 - Find the core at `Bundle.main.bundleURL` + `Contents/Helpers/scriptcast`.
-- Run it with `Process` + `Pipe`, read `fileHandleForReading.bytes.lines`, decode each line as an event. Write secrets to stdin, then close it.
+- Run it with `Process` + `Pipe`. Read both pipes with `readabilityHandler`, split stdout on `\n` only, decode each line as an event, and take the exit status from `terminationHandler`. Write secrets to stdin, then close it. Never call `waitUntilExit()`, `readToEnd()` or `bytes.lines` from a Swift task. (Changed after Phase 12: `waitUntilExit()` after an `await` hung the self-test on CI, and `bytes.lines` also splits at U+0085.)
 
 ### Main window, top to bottom
 
@@ -318,7 +318,7 @@ Use only `actions/checkout`, `actions/setup-go` and the preinstalled `gh` CLI, t
 - Every push and PR: `go vet`, `go test ./...`, Linux build, and a macOS runner build of the app. The macOS job is the only place Swift compiles, so it must run on every change.
 - Tag `v*`: core for darwin arm64 and amd64 merged with `lipo`; Swift built for both arches into a universal app; ad-hoc sign; zip with `ditto`. Linux amd64 and arm64 tarballs (core, GUI, `.desktop`, icon). Write `SHA256SUMS`, then `gh release create`.
 - The four assets (Phase 9): `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz` (the core alone, for headless Macs), `scriptcast-linux-amd64.tar.gz`, `scriptcast-linux-arm64.tar.gz`, plus `SHA256SUMS`. Jobs pass assets through the release with `gh` (no artifact actions): create a draft, upload from the macOS and Linux jobs, add `SHA256SUMS`, then publish (tags only). A manual run with `draft_release`, or a push whose message contains `[draft release]`, stops at the draft.
-- CI also runs the Linux GUI tests offscreen (against a fake core and the real one), the macOS app's `--selftest` (the app and the core agree on the JSON), both apps' `--screenshots` (base64 in the log), and the installer against a local server on Ubuntu and under macOS's `/bin/bash` 3.2.
+- CI also runs the Linux GUI tests offscreen (against a fake core and the real one), the macOS app's `--selftest` (the app and the core agree on the JSON; 30 runs through `scripts/ci-selftest.sh`, which fails a run still going after 60 seconds and prints a sample of its threads), both apps' `--screenshots` (base64 in the log), and the installer against a local server on Ubuntu and under macOS's `/bin/bash` 3.2.
 - Google client ID and secret come from repo secrets into `-ldflags` for release builds only.
 
 ## Repo layout
@@ -351,7 +351,7 @@ scriptcast/
   linux/test_gui.py           GUI tests (fake core, real core)
   assets/icon.svg, AppIcon.icns, icon-256.png
   packaging/arch/PKGBUILD
-  scripts/build-macos.sh, build-linux.sh, make-icons.py
+  scripts/build-macos.sh, build-linux.sh, make-icons.py, ci-selftest.sh
   install.sh
   examples/Sample Episode.txt
   .github/workflows/release.yml
