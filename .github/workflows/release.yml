@@ -42,6 +42,41 @@ jobs:
       - name: Linux build
         run: CGO_ENABLED=0 go build -trimpath -o /tmp/scriptcast ./cmd/scriptcast && /tmp/scriptcast version
 
+  linux-gui:
+    name: Linux GUI tests and screenshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Qt runtime libraries and PySide6
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 fonts-dejavu-core >/dev/null
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "PySide6-Essentials==6.12.1"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build the core and the tarballs
+        run: |
+          scripts/build-linux.sh
+          tar -xzf dist/scriptcast-linux-amd64.tar.gz -C dist
+      - name: GUI tests (fake core, then the real core)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SCRIPTCAST_REAL_CORE: dist/scriptcast-linux-amd64/bin/scriptcast
+        run: python3 -m unittest linux/test_gui.py -v
+      - name: Offscreen screenshots (saved in the log, base64)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          dist/scriptcast-linux-amd64/bin/scriptcast-gui --screenshots "$RUNNER_TEMP/shots"
+          for f in "$RUNNER_TEMP"/shots/*.png; do
+            echo "SCREENSHOT-BEGIN $(basename "$f")"
+            base64 -w 120 "$f"
+            echo "SCREENSHOT-END"
+          done
+
   macos:
     name: macOS app build
     runs-on: macos-15
@@ -54,15 +89,20 @@ jobs:
       - run: go test ./...
       - name: Build Scriptcast.app
         run: scripts/build-macos.sh
-      - name: Launch the app and take a screenshot
-        continue-on-error: true
+      - name: App and core agree on the JSON (self-test, no account needed)
+        run: dist/Scriptcast.app/Contents/MacOS/Scriptcast --selftest "examples/Sample Episode.txt"
+      - name: Launch the app
         run: |
           open dist/Scriptcast.app
-          sleep 12
-          pgrep -x Scriptcast >/dev/null || { echo "the app is not running"; exit 1; }
-          screencapture -x /tmp/shot.png
-          sips -Z 1100 /tmp/shot.png >/dev/null
-          echo "SCREENSHOT-BEGIN"
-          base64 -i /tmp/shot.png -b 120
-          echo "SCREENSHOT-END"
+          sleep 10
+          pgrep -x Scriptcast >/dev/null || { echo "the app quit or crashed on launch"; exit 1; }
           pkill -x Scriptcast || true
+      - name: Screenshots (demo data, drawn offscreen by the app)
+        run: |
+          dist/Scriptcast.app/Contents/MacOS/Scriptcast --screenshots "$RUNNER_TEMP/shots"
+          for f in "$RUNNER_TEMP"/shots/*.png; do
+            sips -Z 900 "$f" >/dev/null
+            echo "SCREENSHOT-BEGIN $(basename "$f")"
+            base64 -i "$f" -b 120
+            echo "SCREENSHOT-END"
+          done

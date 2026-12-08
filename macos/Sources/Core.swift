@@ -94,12 +94,21 @@ final class Core {
     /// Stops the running command: SIGTERM, which the core turns into a
     /// clean cancel within 2 seconds.
     func cancel() {
-        lock.lock()
-        let p = process
-        lock.unlock()
-        if let p = p, p.isRunning {
+        if let p = currentProcess(), p.isRunning {
             p.terminate()
         }
+    }
+
+    private func currentProcess() -> Process? {
+        lock.lock()
+        defer { lock.unlock() }
+        return process
+    }
+
+    private func setProcess(_ p: Process?) {
+        lock.lock()
+        defer { lock.unlock() }
+        process = p
     }
 
     /// Runs `scriptcast args...`. `stdin` (a secret) is written to the
@@ -130,9 +139,7 @@ final class Core {
             output.stderr = "Cannot start the Scriptcast core: \(error.localizedDescription)"
             return output
         }
-        lock.lock()
-        process = p
-        lock.unlock()
+        setProcess(p)
 
         if let s = stdin {
             input.fileHandleForWriting.write(Data(s.utf8))
@@ -161,9 +168,7 @@ final class Core {
         output.stderr = String(decoding: errData, as: UTF8.self)
         p.waitUntilExit()
         output.exitCode = p.terminationStatus
-        lock.lock()
-        process = nil
-        lock.unlock()
+        setProcess(nil)
         return output
     }
 }

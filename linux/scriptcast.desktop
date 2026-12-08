@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Scriptcast
+GenericName=Script to voiceover
+Comment=Turn a script into an ElevenLabs voiceover, file it in Google Drive and send the link
+Exec=scriptcast-gui %F
+Icon=scriptcast
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=voiceover;ElevenLabs;Drive;WhatsApp;script;
+StartupWMClass=scriptcast

@@ -3,7 +3,6 @@ package pipeline
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -58,8 +57,8 @@ func TestEstimate(t *testing.T) {
 }
 
 func TestSampleEpisodeParses(t *testing.T) {
-	_, file, _, _ := runtime.Caller(0)
-	sample := filepath.Join(filepath.Dir(file), "..", "..", "examples", "Sample Episode.txt")
+	// Tests run in the package folder (also under -trimpath).
+	sample := filepath.Join("..", "..", "examples", "Sample Episode.txt")
 	cfg := config.Defaults()
 	p, err := PreviewFile(sample, cfg)
 	if err != nil {

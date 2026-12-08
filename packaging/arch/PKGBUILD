@@ -1,0 +1,61 @@
+# Maintainer: Matthew <https://github.com/shtmthw>
+#
+# Builds Scriptcast from a tagged source tarball, following the Arch Go
+# package guidelines (https://wiki.archlinux.org/title/Go_package_guidelines).
+# The Google OAuth client is not baked in here: users import
+# client_secret.json in Settings, or build with the client in the
+# environment (SCRIPTCAST_GOOGLE_CLIENT_ID / _SECRET).
+#
+# On KDE Plasma, secrets need "Use KWallet for the Secret Service interface"
+# switched on in System Settings.
+
+pkgname=scriptcast
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Turn a script into an ElevenLabs voiceover, file it in Google Drive and send the link by WhatsApp or email"
+arch=('x86_64' 'aarch64')
+url="https://github.com/shtmthw/scriptcast"
+license=('LicenseRef-unknown') # the repository has no LICENSE file yet
+depends=('python' 'pyside6' 'libsecret' 'xdg-utils')
+makedepends=('go' 'git')
+optdepends=('ffmpeg: run the MP3 join test in check()')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/shtmthw/scriptcast/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP') # replace with the tarball's sum (updpkgsums) when publishing to the AUR
+
+_srcdir() {
+	# GitHub names the folder after the repository (Scriptcast-0.1.0).
+	find "$srcdir" -mindepth 1 -maxdepth 1 -type d -iname "scriptcast-$pkgver" | head -n 1
+}
+
+prepare() {
+	cd "$(_srcdir)"
+	mkdir -p build
+}
+
+build() {
+	cd "$(_srcdir)"
+	export CGO_CPPFLAGS="${CPPFLAGS}"
+	export CGO_CFLAGS="${CFLAGS}"
+	export CGO_CXXFLAGS="${CXXFLAGS}"
+	export CGO_LDFLAGS="${LDFLAGS}"
+	export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
+	go build \
+		-ldflags "-linkmode=external -X github.com/shtmthw/scriptcast/internal/buildinfo.Version=v$pkgver -X github.com/shtmthw/scriptcast/internal/buildinfo.Commit=v$pkgver" \
+		-o build/scriptcast ./cmd/scriptcast
+}
+
+check() {
+	cd "$(_srcdir)"
+	go test ./...
+}
+
+package() {
+	cd "$(_srcdir)"
+	install -Dm755 build/scriptcast "$pkgdir/usr/bin/scriptcast"
+	install -Dm755 linux/scriptcast-gui "$pkgdir/usr/bin/scriptcast-gui"
+	install -Dm644 linux/scriptcast_gui.py "$pkgdir/usr/share/scriptcast/scriptcast_gui.py"
+	install -Dm644 linux/scriptcast.desktop "$pkgdir/usr/share/applications/scriptcast.desktop"
+	install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/scriptcast.svg"
+	install -Dm644 "examples/Sample Episode.txt" "$pkgdir/usr/share/doc/scriptcast/examples/Sample Episode.txt"
+	install -Dm644 README.md "$pkgdir/usr/share/doc/scriptcast/README.md"
+}

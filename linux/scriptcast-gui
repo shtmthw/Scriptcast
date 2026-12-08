@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts the Scriptcast GUI installed next to this launcher (../share/scriptcast).
+here=$(dirname "$(readlink -f "$0")")
+exec python3 "$here/../share/scriptcast/scriptcast_gui.py" "$@"

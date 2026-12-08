@@ -113,10 +113,13 @@ final class AppState: ObservableObject {
 
     private var runCore: Core?
     private var actionCore: Core?
+    /// Demo data for screenshots: no core is run.
+    var demo = false
 
     // MARK: Refresh
 
     func refreshAll() async {
+        if demo { return }
         await refreshStatus()
         await refreshConfig()
         if status?.connected.elevenlabs == true {
@@ -125,6 +128,7 @@ final class AppState: ObservableObject {
     }
 
     func refreshStatus() async {
+        if demo { return }
         let out = await Core().run(["status", "--json"])
         if let s = out.result(StatusData.self) {
             status = s
@@ -134,6 +138,7 @@ final class AppState: ObservableObject {
     }
 
     func refreshConfig() async {
+        if demo { return }
         let out = await Core().run(["config", "show", "--json"])
         if let c = out.result(ConfigData.self) {
             config = c
@@ -143,6 +148,7 @@ final class AppState: ObservableObject {
     }
 
     func refreshVoices() async {
+        if demo { return }
         async let v = Core().run(["voices", "--json"])
         async let m = Core().run(["models", "--json"])
         async let q = Core().run(["quota", "--json"])
