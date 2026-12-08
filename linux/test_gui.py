@@ -143,6 +143,18 @@ class GUITest(unittest.TestCase):
         for c in ("status", "config", "voices", "models", "quota"):
             self.assertIn(c, cmds)
 
+    def test_settings_button_and_setup_banner(self):
+        self.assertTrue(self.win.settings_btn.isVisibleTo(self.win))
+        self.win.refresh()
+        # The fake status has ElevenLabs but not Google connected.
+        self.assertTrue(wait_until(lambda: self.win.status is not None))
+        self.assertTrue(self.win.setup.isVisibleTo(self.win))
+        self.assertIn("connect Google Drive", self.win.setup_text.text())
+        self.assertNotIn("ElevenLabs", self.win.setup_text.text())
+        self.win.settings_btn.click()
+        self.assertTrue(self.win.settings is not None and self.win.settings.isVisible())
+        self.assertEqual(self.win.settings.tabs.currentIndex(), 0)
+
     def test_add_files_parse_and_prefill(self):
         a, b = self.script("one.txt"), self.script("bad.txt")
         self.win.add_files([a, b])

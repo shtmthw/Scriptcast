@@ -348,6 +348,20 @@ class MainWindow(QMainWindow):
         self.banner.hide()
         lay.addWidget(self.banner)
 
+        # First run: say what is missing, with a way into Settings.
+        self.setup = QFrame()
+        self.setup.setStyleSheet("QFrame#setup { background: rgba(61,174,233,0.12); border-radius: 6px; }")
+        self.setup.setObjectName("setup")
+        srow = QHBoxLayout(self.setup)
+        self.setup_text = QLabel()
+        self.setup_text.setWordWrap(True)
+        srow.addWidget(self.setup_text, 1)
+        setup_btn = QPushButton(themed_icon(["configure", "preferences-system"]), "Open Settings")
+        setup_btn.clicked.connect(lambda: self.open_settings(0))
+        srow.addWidget(setup_btn, 0, Qt.AlignVCenter)
+        self.setup.hide()
+        lay.addWidget(self.setup)
+
         # 1. Scripts
         head = QHBoxLayout()
         h = QLabel("<b>Scripts</b>")
@@ -361,6 +375,13 @@ class MainWindow(QMainWindow):
         self.clear_btn.clicked.connect(self.clear_scripts)
         for b in (self.open_btn, self.remove_btn, self.clear_btn):
             head.addWidget(b)
+        # Settings is also in the menu bar, but Plasma's global menu (and
+        # some window styles) hide that, so it gets a visible button.
+        head.addSpacing(12)
+        self.settings_btn = QPushButton(themed_icon(["configure", "preferences-system"]), "Settings")
+        self.settings_btn.setToolTip("Accounts, WhatsApp, Email and General settings (Ctrl+,)")
+        self.settings_btn.clicked.connect(lambda: self.open_settings(0))
+        head.addWidget(self.settings_btn)
         lay.addLayout(head)
         self.list = DropList()
         self.list.dropped.connect(self.add_files)
@@ -500,7 +521,18 @@ class MainWindow(QMainWindow):
             self.banner.show()
         else:
             self.banner.hide()
-        if self.status.get("connected", {}).get("elevenlabs"):
+        connected = self.status.get("connected", {})
+        missing = []
+        if not connected.get("elevenlabs"):
+            missing.append("add your ElevenLabs API key")
+        if not connected.get("google"):
+            missing.append("connect Google Drive")
+        if missing:
+            self.setup_text.setText("To start, " + " and ".join(missing) + " in Settings → Accounts.")
+            self.setup.show()
+        else:
+            self.setup.hide()
+        if connected.get("elevenlabs"):
             self.load_voices()
         if self.settings:
             self.settings.update_status(self.status)

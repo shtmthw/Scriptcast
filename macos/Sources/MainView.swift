@@ -14,6 +14,19 @@ struct MainView: View {
                 if let w = state.status?.secretsWarning, !w.isEmpty {
                     Banner(text: w + ". " + (state.status?.secretsDetail ?? ""))
                 }
+                if let missing = setupMissing {
+                    HStack {
+                        Image(systemName: "person.crop.circle.badge.exclamationmark").foregroundStyle(.blue)
+                        Text("To start, \(missing) in Settings → Accounts.")
+                        Spacer()
+                        Button("Open Settings") {
+                            state.settingsTab = .accounts
+                            openSettings()
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.10)))
+                }
                 scriptsSection
                 choicesSection
                 recipientsSection
@@ -47,6 +60,10 @@ struct MainView: View {
                     Button("Clear") { state.clearScripts() }
                         .disabled(state.running)
                 }
+                SettingsLink {
+                    Label("Settings", systemImage: "gearshape")
+                }
+                .help("Accounts, WhatsApp, Email and General settings (⌘,)")
             }
             if state.scripts.isEmpty {
                 RoundedRectangle(cornerRadius: 10)
@@ -186,6 +203,15 @@ struct MainView: View {
             }
             .frame(height: 160)
         }
+    }
+
+    /// What still needs connecting, or nil when the accounts are ready.
+    private var setupMissing: String? {
+        guard let c = state.status?.connected else { return nil }
+        var parts: [String] = []
+        if !c.elevenlabs { parts.append("add your ElevenLabs API key") }
+        if !c.google { parts.append("connect Google Drive") }
+        return parts.isEmpty ? nil : parts.joined(separator: " and ")
     }
 
     private func apply(_ fix: Fix) {
