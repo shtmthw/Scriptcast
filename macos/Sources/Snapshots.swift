@@ -120,7 +120,7 @@ enum SelfTest {
         let parse = await Core().run(["parse", "--json", "--", file])
         let previews = parse.results(Preview.self)
         check(previews.count == 1 && !(previews.first?.title.isEmpty ?? true), "parse --json decodes: \(previews.first?.title ?? "nothing")")
-        let run = await Core().run(["run", "--json", "--dry-run", "--", file])
+        let run = await Core().run(["run", "--json", "--dry-run", "--client", "Self Test", "--", file])
         let results = run.results(RunResult.self)
         check(results.count == 1 && results.first?.dryRun == true, "run --dry-run decodes (exit \(run.exitCode))")
         check(run.events.contains { $0.type == "step" && $0.step == "tts" && $0.state == "skipped" }, "run --dry-run step events")

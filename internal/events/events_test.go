@@ -84,9 +84,9 @@ func TestErrorWithoutCodeOmitsIt(t *testing.T) {
 
 func TestErrorCodesMatchPlan(t *testing.T) {
 	want := []string{"eleven_auth", "eleven_quota", "voice_not_found", "google_not_connected", "google_reauth",
-		"drive_error", "phone_invalid", "whatsapp_auth", "whatsapp_template", "smtp_auth"}
+		"drive_error", "phone_invalid", "whatsapp_auth", "whatsapp_template", "smtp_auth", "client_invalid"}
 	got := []string{CodeElevenAuth, CodeElevenQuota, CodeVoiceNotFound, CodeGoogleNotConnected, CodeGoogleReauth,
-		CodeDriveError, CodePhoneInvalid, CodeWhatsAppAuth, CodeWhatsAppTemplate, CodeSMTPAuth}
+		CodeDriveError, CodePhoneInvalid, CodeWhatsAppAuth, CodeWhatsAppTemplate, CodeSMTPAuth, CodeClientInvalid}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("codes = %v, want %v", got, want)
 	}

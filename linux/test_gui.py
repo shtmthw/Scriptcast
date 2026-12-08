@@ -177,12 +177,15 @@ class GUITest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: len(self.win.previews) == 1))
         args = self.win.run_args(dry=False)
         self.assertEqual(args, ["run", "--json", "--", a])
+        self.win.client = "Acme Media"
+        args = self.win.run_args(dry=False)
+        self.assertEqual(args, ["run", "--json", "--client=Acme Media", "--", a])
         self.win.whatsapp.setText("+447700900123")
         self.win.email.setText("")
         self.win.voice.addItem("Aria", "v2")
         self.win.voice.setCurrentIndex(self.win.voice.findData("v2"))
         args = self.win.run_args(dry=True)
-        self.assertEqual(args, ["run", "--json", "--dry-run", "--voice", "v2", "--whatsapp=+447700900123", "--email=", "--", a])
+        self.assertEqual(args, ["run", "--json", "--dry-run", "--voice", "v2", "--whatsapp=+447700900123", "--email=", "--client=Acme Media", "--", a])
 
     def test_run_updates_steps_errors_and_results(self):
         a = self.script("one.txt")
@@ -284,6 +287,7 @@ class RealCoreTest(unittest.TestCase):
         self.assertEqual(p["whatsapp"], ["+12025550143"])
         self.assertGreater(p["characters"], 100)
         self.assertIn("characters", self.win.estimate.text())
+        self.win.client = "Self Test"
         self.win.run(dry=True)
         self.assertTrue(wait_until(lambda: self.win.run_core is None, timeout=30))
         self.assertEqual(self.win.results_lay.count(), 1)

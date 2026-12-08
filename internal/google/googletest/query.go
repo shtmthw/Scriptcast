@@ -9,8 +9,9 @@ import (
 
 // Clause is one condition of a Drive search query.
 type Clause struct {
-	Field string // name, mimeType, trashed or parents
-	Op    string // =, != or in
+	Field string // name, mimeType, trashed, parents or properties
+	Op    string // =, !=, in or has
+	Key   string // the property key, for properties has { ... }
 	Value string // unescaped string, or "true"/"false"
 }
 
@@ -18,6 +19,7 @@ type Clause struct {
 // clauses joined by "and", each one of
 //
 //	name = 'x'   mimeType = 'x'   mimeType != 'x'   trashed = false   'id' in parents
+//	properties has { key='k' and value='v' }
 //
 // Inside a string, \' is a quote and \\ a backslash; any other backslash, or
 // a bare quote, is an error, as it would end the string early on the real
@@ -37,6 +39,20 @@ func ParseQuery(q string) ([]Clause, error) {
 		case toks[i].str && i+2 < len(toks) && toks[i+1].text == "in" && !toks[i+1].str && toks[i+2].text == "parents" && !toks[i+2].str:
 			c = Clause{Field: "parents", Op: "in", Value: toks[i].text}
 			i += 3
+		case !toks[i].str && toks[i].text == "properties":
+			// properties has { key='k' and value='v' }: 11 tokens.
+			want := []string{"properties", "has", "{", "key", "=", "", "and", "value", "=", "", "}"}
+			if i+len(want) > len(toks) {
+				return nil, errors.New("properties needs has { key='k' and value='v' }")
+			}
+			for k, w := range want {
+				t := toks[i+k]
+				if (w == "") != t.str || (w != "" && t.text != w) {
+					return nil, fmt.Errorf("properties needs has { key='k' and value='v' }, got %q", t.text)
+				}
+			}
+			c = Clause{Field: "properties", Op: "has", Key: toks[i+5].text, Value: toks[i+9].text}
+			i += len(want)
 		case !toks[i].str && i+2 < len(toks) && (toks[i+1].text == "=" || toks[i+1].text == "!="):
 			c = Clause{Field: toks[i].text, Op: toks[i+1].text, Value: toks[i+2].text}
 			switch c.Field {
@@ -102,8 +118,8 @@ func lex(q string) ([]token, error) {
 				return nil, errors.New("unterminated string")
 			}
 			toks = append(toks, token{text: b.String(), str: true})
-		case c == '=':
-			toks = append(toks, token{text: "="})
+		case c == '=' || c == '{' || c == '}':
+			toks = append(toks, token{text: string(c)})
 			i++
 		case c == '!' && i+1 < len(q) && q[i+1] == '=':
 			toks = append(toks, token{text: "!="})
@@ -141,6 +157,9 @@ func match(it *Item, c Clause) bool {
 		return (it.Name == c.Value) == (c.Op == "=")
 	case "mimeType":
 		return (it.MimeType == c.Value) == (c.Op == "=")
+	case "properties":
+		v, ok := it.Properties[c.Key]
+		return ok && v == c.Value
 	}
 	return false
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"slices"
@@ -19,7 +20,7 @@ import (
 )
 
 const (
-	runUsage   = "scriptcast run [--voice V] [--model M] [--whatsapp N,...] [--email A,...] [--dry-run] [--no-open] [--json] FILE..."
+	runUsage   = "scriptcast run --client NAME [--voice V] [--model M] [--whatsapp N,...] [--email A,...] [--dry-run] [--no-open] [--json] FILE..."
 	parseUsage = "scriptcast parse FILE... [--json]"
 )
 
@@ -52,13 +53,28 @@ func cmdRun(ctx context.Context, a *app, args []string) int {
 	fs.Var(&em, "email", "email addresses, comma-separated; replaces the scripts' lists")
 	dry := fs.Bool("dry-run", false, "parse, check and estimate only; spend nothing, upload and send nothing")
 	noOpen := fs.Bool("no-open", false, "do not open WhatsApp click-to-chat links; report them instead")
+	clientFlag := fs.String("client", "", "the client's name (required): files go in the Drive folder <client>/<title>")
 	files, err := parseArgs(fs, args)
 	ev := events.New(a.stdout, a.stderr, *jsonOut || (err != nil && hasJSONFlag(args)))
 	if err != nil {
+		if strings.Contains(err.Error(), "-client") { // --client with no value
+			return codedError(ev, events.CodeClientInvalid, noClientMessage, exitUsage)
+		}
 		return flagError(a, ev, runUsage, err)
 	}
 	if len(files) == 0 {
 		return usageError(ev, "run needs at least one script file\nUsage: "+runUsage)
+	}
+	// The client is checked before anything else, so a bad name costs no
+	// network call and no credits, in a dry run too.
+	clientGiven := false
+	fs.Visit(func(f *flag.Flag) { clientGiven = clientGiven || f.Name == "client" })
+	if !clientGiven {
+		return codedError(ev, events.CodeClientInvalid, noClientMessage, exitUsage)
+	}
+	client, err := google.NormalizeClientName(*clientFlag)
+	if err != nil {
+		return codedError(ev, events.CodeClientInvalid, err.Error(), exitUsage)
 	}
 	cfg, _, err := loadConfig(a, ev)
 	if err != nil {
@@ -79,6 +95,7 @@ func cmdRun(ctx context.Context, a *app, args []string) int {
 			WhatsApp: wa.items, WhatsAppSet: wa.set,
 			Email: em.items, EmailSet: em.set,
 			DryRun: *dry, NoOpen: *noOpen,
+			Client: client,
 		},
 		Events: ev,
 	}
@@ -110,7 +127,13 @@ func cmdRun(ctx context.Context, a *app, args []string) int {
 		if connect == nil {
 			return code
 		}
-		r.ConnectDrive = connect
+		r.ConnectDrive = func(ctx context.Context) (pipeline.Drive, error) {
+			d, err := connect(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return d, nil
+		}
 		if code := buildSenders(ctx, a, ev, store, cfg, &r.Senders); code != exitOK {
 			return code
 		}
@@ -124,10 +147,13 @@ func cmdRun(ctx context.Context, a *app, args []string) int {
 	return exitFailed
 }
 
+// noClientMessage is the client_invalid message when --client is missing.
+const noClientMessage = `No client is set: pass --client NAME, for example --client "Acme Media". Each script goes in the Drive folder <client>/<title>`
+
 // googleConnector checks, without network, that Drive can be used, and
-// returns the function the pipeline calls (once, before the first
-// voiceover) to refresh the token and build the client.
-func googleConnector(ctx context.Context, ev *events.Emitter, store *secrets.Store, cfg config.Config) (func(context.Context) (pipeline.Drive, error), int) {
+// returns the function that refreshes the token and builds the client (the
+// pipeline calls it once, before the first voiceover).
+func googleConnector(ctx context.Context, ev *events.Emitter, store *secrets.Store, cfg config.Config) (func(context.Context) (*google.Drive, error), int) {
 	endpoints, err := google.EndpointsFromEnv()
 	if err != nil {
 		return nil, usageError(ev, err.Error())
@@ -147,7 +173,7 @@ func googleConnector(ctx context.Context, ev *events.Emitter, store *secrets.Sto
 	case err != nil:
 		return nil, failure(ev, "cannot read google_token: "+err.Error())
 	}
-	return func(ctx context.Context) (pipeline.Drive, error) {
+	return func(ctx context.Context) (*google.Drive, error) {
 		o := google.NewOAuth(client, endpoints)
 		o.Secret = ev.AddSecret
 		ts := google.NewTokenSource(o, store)
@@ -160,7 +186,7 @@ func googleConnector(ctx context.Context, ev *events.Emitter, store *secrets.Sto
 			ev.Warn("Full Drive access is on, but Google Drive was connected with access to Scriptcast's own files only; reconnect in Settings to use it")
 		}
 		d := google.NewDrive(endpoints, ts)
-		d.Log = ev.Log
+		d.Log, d.Warn = ev.Log, ev.Warn
 		return d, nil
 	}, exitOK
 }

@@ -5,8 +5,8 @@
 //	POST /token                             code exchange (checks the PKCE S256 pair) and refresh
 //	POST /revoke                            token revocation
 //	GET  /drive/v3/about                    about.get
-//	GET  /drive/v3/files                    files.list (parses the q language)
-//	POST /drive/v3/files                    files.create (folders)
+//	GET  /drive/v3/files                    files.list (parses the q language, pages with pageToken)
+//	POST /drive/v3/files                    files.create (folders, with properties)
 //	POST /upload/drive/v3/files             resumable upload, new file
 //	PATCH /upload/drive/v3/files/{id}       resumable upload, new revision
 //	PUT  /upload/drive/v3/files[/{id}]      upload data and status queries
@@ -68,10 +68,24 @@ type Item struct {
 	Created     time.Time
 	Revisions   []Revision
 	Permissions []Permission
+	// Properties are the public custom properties (files.create "properties").
+	Properties map[string]string
 }
 
 // IsFolder reports whether the item is a folder.
 func (it Item) IsFolder() bool { return it.MimeType == FolderMimeType }
+
+// The property that marks a client folder. The fake treats such a folder as
+// private: sharing it is a violation.
+const (
+	ClientPropertyKey   = "scriptcast_kind"
+	ClientPropertyValue = "client"
+)
+
+// IsClientFolder reports whether the item is a folder tagged as a client folder.
+func (it Item) IsClientFolder() bool {
+	return it.IsFolder() && it.Properties[ClientPropertyKey] == ClientPropertyValue
+}
 
 // Revision is one version of a file's content.
 type Revision struct {
@@ -200,6 +214,13 @@ type Server struct {
 	// NonGoogleEmails have no Google account: sharing with them fails unless
 	// a notification email is sent.
 	NonGoogleEmails []string
+	// MaxPageSize, when set, caps how many items files.list returns per page
+	// whatever pageSize asks for (the real Drive may return fewer items than
+	// pageSize, so clients must follow nextPageToken).
+	MaxPageSize int
+	// RepeatPageToken makes files.list hand back the token it was given, as
+	// a broken server would.
+	RepeatPageToken bool
 
 	mu         sync.Mutex
 	invites    []Invite
@@ -350,7 +371,7 @@ func (s *Server) AddItem(it Item) string {
 	if it.Created.IsZero() {
 		it.Created = time.Now()
 	}
-	cp := it
+	cp := copyItem(&it)
 	s.items[it.ID] = &cp
 	return it.ID
 }
@@ -459,6 +480,12 @@ func copyItem(it *Item) Item {
 	c.Parents = slices.Clone(it.Parents)
 	c.Revisions = slices.Clone(it.Revisions)
 	c.Permissions = slices.Clone(it.Permissions)
+	if it.Properties != nil {
+		c.Properties = make(map[string]string, len(it.Properties))
+		for k, v := range it.Properties {
+			c.Properties[k] = v
+		}
+	}
 	return c
 }
 
@@ -602,6 +629,9 @@ func fileJSON(it *Item) map[string]any {
 	m := map[string]any{
 		"kind": "drive#file", "id": it.ID, "name": it.Name, "mimeType": it.MimeType,
 		"parents": it.Parents, "createdTime": it.Created.UTC().Format(time.RFC3339Nano),
+	}
+	if len(it.Properties) > 0 {
+		m["properties"] = it.Properties
 	}
 	if n := len(it.Revisions); n > 0 {
 		head := it.Revisions[n-1]
@@ -882,22 +912,56 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 		}
 		return matched[i].ID < matched[j].ID
 	})
-	if n, err := strconv.Atoi(q.Get("pageSize")); err == nil && n > 0 && n < len(matched) {
-		matched = matched[:n]
+	// Paging: the token is the offset of the next item. Drive's default
+	// pageSize is 100 and its maximum 1000.
+	size := 100
+	if v := q.Get("pageSize"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			s.violations = append(s.violations, fmt.Sprintf("files.list: pageSize %q is not 1 to 1000", v)) // s.mu is held
+		} else {
+			size = n
+		}
 	}
+	if s.MaxPageSize > 0 {
+		size = min(size, s.MaxPageSize)
+	}
+	start := 0
+	if tok := q.Get("pageToken"); tok != "" {
+		n, err := strconv.Atoi(strings.TrimPrefix(tok, "page-"))
+		if err != nil || !strings.HasPrefix(tok, "page-") || n < 0 || n > len(matched) {
+			s.mu.Unlock()
+			s.record(r, "files.list", http.StatusBadRequest)
+			s.violate("files.list: unknown pageToken %q", tok)
+			driveError(w, http.StatusBadRequest, "invalid", "Invalid Value", "")
+			return
+		}
+		start = n
+	}
+	end := min(start+size, len(matched))
 	files := []map[string]any{}
-	for _, it := range matched {
+	for _, it := range matched[start:end] {
 		files = append(files, fileJSON(it))
 	}
 	s.mu.Unlock()
+	resp := map[string]any{"kind": "drive#fileList", "incompleteSearch": false, "files": files}
+	// Like Drive, nextPageToken comes back only when fields asks for it (or
+	// fields is not set): a client that asks only for files(...) never pages.
+	if fields := q.Get("fields"); end < len(matched) && (fields == "" || strings.Contains(fields, "nextPageToken")) {
+		resp["nextPageToken"] = fmt.Sprintf("page-%d", end)
+		if s.RepeatPageToken && q.Get("pageToken") != "" {
+			resp["nextPageToken"] = q.Get("pageToken")
+		}
+	}
 	s.record(r, "files.list", http.StatusOK)
-	writeJSON(w, http.StatusOK, map[string]any{"kind": "drive#fileList", "incompleteSearch": false, "files": files})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type fileMeta struct {
-	Name     string   `json:"name"`
-	MimeType string   `json:"mimeType"`
-	Parents  []string `json:"parents"`
+	Name       string            `json:"name"`
+	MimeType   string            `json:"mimeType"`
+	Parents    []string          `json:"parents"`
+	Properties map[string]string `json:"properties"`
 }
 
 func (s *Server) createFolder(w http.ResponseWriter, r *http.Request) {
@@ -937,7 +1001,13 @@ func (s *Server) createFolder(w http.ResponseWriter, r *http.Request) {
 		driveError(w, http.StatusNotFound, "notFound", "File not found: "+parent+".", "")
 		return
 	}
-	it := &Item{ID: s.newID("folder"), Name: m.Name, MimeType: FolderMimeType, Parents: []string{parent}, AppCreated: true, Created: time.Now()}
+	for k, v := range m.Properties {
+		// Drive limits each property to 124 bytes of key plus value.
+		if k == "" || len(k)+len(v) > 124 {
+			s.violations = append(s.violations, fmt.Sprintf("files.create: property %q=%q breaks Drive's limits", k, v)) // s.mu is held
+		}
+	}
+	it := &Item{ID: s.newID("folder"), Name: m.Name, MimeType: FolderMimeType, Parents: []string{parent}, AppCreated: true, Created: time.Now(), Properties: m.Properties}
 	s.items[it.ID] = it
 	resp := fileJSON(it)
 	s.mu.Unlock()
@@ -1263,6 +1333,11 @@ func (s *Server) permissionCreate(w http.ResponseWriter, r *http.Request) {
 		s.record(r, op, http.StatusNotFound)
 		driveError(w, http.StatusNotFound, "notFound", "File not found: "+r.PathValue("id")+".", "")
 		return
+	}
+	if it.IsClientFolder() {
+		// Only title folders are shared; a client folder holds every
+		// title of that client.
+		s.violations = append(s.violations, fmt.Sprintf("%s on the client folder %q (%s): only title folders may be shared", op, it.Name, it.ID))
 	}
 	perm := Permission{Type: p.Type, Role: p.Role, EmailAddress: p.EmailAddress, AllowFileDiscovery: p.AllowFileDiscovery, SendNotificationEmail: notify, EmailMessage: q.Get("emailMessage")}
 	if p.Type == "user" && notify == "true" {

@@ -37,6 +37,10 @@ type Options struct {
 	DryRun bool
 	// NoOpen reports click-to-chat links instead of opening them.
 	NoOpen bool
+	// Client is the client's name, normalised (google.NormalizeClientName).
+	// Every script of the run goes in this client's Drive folder:
+	// <parent>/<client>/<title>.
+	Client string
 }
 
 // TTS is the ElevenLabs client (*eleven.Client).
@@ -49,6 +53,7 @@ type TTS interface {
 
 // Drive is the Google Drive client (*google.Drive).
 type Drive interface {
+	EnsureClientFolder(ctx context.Context, name, parent string) (*google.ClientFolder, error)
 	Publish(ctx context.Context, req google.PublishRequest) (*google.PublishResult, error)
 	Invite(ctx context.Context, fileID, email, message string) (string, error)
 }
@@ -92,28 +97,37 @@ type Runner struct {
 	drive       Drive
 	driveErr    error
 	driveDone   bool
+	client      *google.ClientFolder
+	clientErr   error
+	clientDone  bool
+	titles      []string // titles seen so far in this run, trimmed
 }
 
 // Result is the data of a job's result event. It extends the contract's
 // example (title, folder_url, mp3_path, characters, deliveries).
 type Result struct {
-	File          string             `json:"file"`
-	Title         string             `json:"title"`
-	OK            bool               `json:"ok"`
-	DryRun        bool               `json:"dry_run,omitempty"`
-	Voice         string             `json:"voice,omitempty"`
-	VoiceID       string             `json:"voice_id,omitempty"`
-	Model         string             `json:"model"`
-	Characters    int                `json:"characters"`
-	Requests      int                `json:"requests"`
-	CreditsLeft   *int               `json:"credits_left,omitempty"`
-	CharacterCost *int               `json:"character_cost,omitempty"`
-	MP3Path       string             `json:"mp3_path,omitempty"`
-	FolderID      string             `json:"folder_id,omitempty"`
-	FolderURL     string             `json:"folder_url,omitempty"`
-	FolderCreated bool               `json:"folder_created,omitempty"`
-	Sharing       []google.Grant     `json:"sharing,omitempty"`
-	Deliveries    []deliver.Delivery `json:"deliveries"`
+	File  string `json:"file"`
+	Title string `json:"title"`
+	// Client is the client folder's actual name (an existing folder keeps
+	// its own case), or in a dry run the normalised name typed.
+	Client string `json:"client"`
+	// ClientFolderID is the client folder; left out in a dry run.
+	ClientFolderID string             `json:"client_folder_id,omitempty"`
+	OK             bool               `json:"ok"`
+	DryRun         bool               `json:"dry_run,omitempty"`
+	Voice          string             `json:"voice,omitempty"`
+	VoiceID        string             `json:"voice_id,omitempty"`
+	Model          string             `json:"model"`
+	Characters     int                `json:"characters"`
+	Requests       int                `json:"requests"`
+	CreditsLeft    *int               `json:"credits_left,omitempty"`
+	CharacterCost  *int               `json:"character_cost,omitempty"`
+	MP3Path        string             `json:"mp3_path,omitempty"`
+	FolderID       string             `json:"folder_id,omitempty"`
+	FolderURL      string             `json:"folder_url,omitempty"`
+	FolderCreated  bool               `json:"folder_created,omitempty"`
+	Sharing        []google.Grant     `json:"sharing,omitempty"`
+	Deliveries     []deliver.Delivery `json:"deliveries"`
 }
 
 // stepError is a failed step: the error code for the GUI and the message.
@@ -196,7 +210,7 @@ func (r *Runner) failStep(ctx context.Context, j *job, step string, err error) b
 }
 
 func (r *Runner) runJob(ctx context.Context, n int, file string) bool {
-	j := &job{n: n, file: file, res: Result{File: file, Deliveries: []deliver.Delivery{}}}
+	j := &job{n: n, file: file, res: Result{File: file, Client: r.clientName(), Deliveries: []deliver.Delivery{}}}
 
 	r.step(j, events.StepParse, events.StateRunning, filepath.Base(file), nil)
 	if err := r.parse(ctx, j); err != nil {
@@ -239,6 +253,14 @@ func ttsDoneMessage(j *job) string {
 	return fmt.Sprintf("%d of %d requests", j.res.Requests, j.res.Requests)
 }
 
+// clientName is the client folder's name once found, else the name typed.
+func (r *Runner) clientName() string {
+	if r.client != nil {
+		return r.client.Name
+	}
+	return r.Options.Client
+}
+
 func (r *Runner) result(j *job) {
 	if r.Events.JSON() {
 		r.Events.Emit(events.Event{Type: events.TypeResult, Job: events.Int(j.n), Data: j.res})
@@ -250,6 +272,9 @@ func (r *Runner) result(j *job) {
 // PrintResult writes a job's result for people.
 func PrintResult(w io.Writer, res Result) {
 	fmt.Fprintln(w, res.Title)
+	if res.Client != "" {
+		fmt.Fprintf(w, "  Drive:     %s / %s\n", res.Client, res.Title)
+	}
 	if res.DryRun {
 		fmt.Fprintf(w, "  Dry run:   %s\n", Estimate(res.Characters, res.Requests, res.CreditsLeft))
 		fmt.Fprintf(w, "  Voice:     %s\n  Model:     %s\n", res.Voice, res.Model)
@@ -305,6 +330,9 @@ func (r *Runner) parse(ctx context.Context, j *job) error {
 	j.res.Title, j.res.Characters = s.Title, s.Characters
 	for _, w := range s.Warnings {
 		r.warn(j, w)
+	}
+	if err := r.claimTitle(s.Title); err != nil {
+		return err
 	}
 
 	wa, em := s.WhatsApp, s.Email
@@ -383,17 +411,57 @@ func (r *Runner) parse(ctx context.Context, j *job) error {
 		j.res.MP3Path = LocalMP3Path(j.file, s.Title)
 	}
 
-	// Google, before any credits are spent.
+	// Google, before any credits are spent: the connection, then the
+	// client folder (looked up once per run).
 	if !r.Options.DryRun {
-		if _, err := r.connectDrive(ctx); err != nil {
+		d, err := r.connectDrive(ctx)
+		if err != nil {
 			code := google.ErrorCode(err)
 			if errors.Is(err, google.ErrNoClient) {
 				code = events.CodeGoogleNotConnected
 			}
 			return fail(code, err.Error())
 		}
+		cf, err := r.clientFolder(ctx, d)
+		if err != nil {
+			code := google.ErrorCode(err)
+			var ce *google.ClientNameError
+			switch {
+			case errors.As(err, &ce):
+				code = events.CodeClientInvalid
+			case code == "":
+				code = events.CodeDriveError
+			}
+			return fail(code, err.Error())
+		}
+		j.res.Client, j.res.ClientFolderID = cf.Name, cf.ID
 	}
 	return ctx.Err()
+}
+
+// claimTitle refuses a title already used by an earlier script of this
+// run (ignoring case): both would use the folder <client>/<title>, and the
+// later one would replace the earlier one's files.
+func (r *Runner) claimTitle(title string) error {
+	title = strings.TrimSpace(title)
+	for _, t := range r.titles {
+		if strings.EqualFold(t, title) {
+			return fail("", fmt.Sprintf("Another script in this run is also titled %q: both would use the folder %s/%s and the later one would replace the earlier one's files. Change one title: line, or run them separately.", title, r.clientName(), title))
+		}
+	}
+	r.titles = append(r.titles, title)
+	return nil
+}
+
+// clientFolder finds or creates the run's client folder, once per run. A
+// failure is kept, so every script fails at parse with it; a cancelled
+// lookup is tried again by the next script.
+func (r *Runner) clientFolder(ctx context.Context, d Drive) (*google.ClientFolder, error) {
+	if !r.clientDone {
+		r.client, r.clientErr = d.EnsureClientFolder(ctx, r.Options.Client, r.Config.DriveParentFolder)
+		r.clientDone = ctx.Err() == nil
+	}
+	return r.client, r.clientErr
 }
 
 // SaveLocal reports whether the MP3 is saved next to the script.
@@ -524,11 +592,13 @@ func (r *Runner) upload(ctx context.Context, j *job, mp3 []byte) error {
 	}
 	mp3Name, txtName := j.s.Title+".mp3", j.s.Title+".txt"
 	req := google.PublishRequest{
-		Title:       j.s.Title,
-		Parent:      r.Config.DriveParentFolder,
-		ShareMode:   r.Config.ShareMode,
-		Emails:      deliver.DriveStepEmails(r.Config.EmailMode, j.rcpt.Email),
-		HasWhatsApp: len(j.rcpt.WhatsApp) > 0,
+		Title:        j.s.Title,
+		Client:       r.Options.Client,
+		ClientFolder: r.client,
+		Parent:       r.Config.DriveParentFolder,
+		ShareMode:    r.Config.ShareMode,
+		Emails:       deliver.DriveStepEmails(r.Config.EmailMode, j.rcpt.Email),
+		HasWhatsApp:  len(j.rcpt.WhatsApp) > 0,
 		Files: []google.Upload{
 			{Name: mp3Name, MimeType: "audio/mpeg", Content: bytes.NewReader(mp3), Size: int64(len(mp3)), Progress: progress(mp3Name)},
 			{Name: txtName, MimeType: "text/plain", Content: bytes.NewReader(j.data), Size: int64(len(j.data)), Progress: func(sent, size int64) {
@@ -546,6 +616,12 @@ func (r *Runner) upload(ctx context.Context, j *job, mp3 []byte) error {
 		return fail(code, err.Error())
 	}
 	j.res.FolderID, j.res.FolderURL, j.res.FolderCreated, j.res.Sharing = res.FolderID, res.FolderURL, res.FolderCreated, res.Sharing
+	if res.ClientFolderID != "" {
+		j.res.Client, j.res.ClientFolderID = res.ClientName, res.ClientFolderID
+	}
+	for _, w := range res.Warnings {
+		r.warn(j, w)
+	}
 	if err != nil {
 		// Only sharing failed: the files are in Drive. Recipients may not
 		// be able to open the link; the deliveries still go out.

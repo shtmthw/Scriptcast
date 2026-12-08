@@ -1,10 +1,22 @@
 # Scriptcast
 
-Scriptcast turns a video script (`.txt`) into an ElevenLabs voiceover, files the MP3 and the script in a Google Drive folder named after the title, and sends the folder link by WhatsApp or email. It runs as a native macOS app, a Linux (Qt) app, or a command line tool.
+Scriptcast turns a video script (`.txt`) into an ElevenLabs voiceover, files the MP3 and the script in a Google Drive folder named after the title inside the client's folder, and sends the title folder's link by WhatsApp or email. It runs as a native macOS app, a Linux (Qt) app, or a command line tool.
 
 ```text
-script.txt  →  ElevenLabs voiceover  →  Drive folder "<title>"  →  WhatsApp / email
+script.txt  →  ElevenLabs voiceover  →  Drive folder "<client>/<title>"  →  WhatsApp / email
 ```
+
+In Drive, every run names a client, and each script gets its own folder inside that client's folder:
+
+```text
+My Drive (or the folder set as drive_parent_folder)/
+└── Acme Media/                 the client folder: private, never shared or sent
+    └── Agentic AI Ep 3/        the link editors get, shared by the sharing setting
+        ├── Agentic AI Ep 3.mp3
+        └── Agentic AI Ep 3.txt
+```
+
+Client names match ignoring case and extra spaces, so "acme media" reuses "Acme Media". Title folders made before client folders existed stay where they are; a run that creates the new `<client>/<title>` folder says so, because its link is new.
 
 ## Install
 
@@ -47,16 +59,17 @@ email: editor@example.com, owner@example.com
 Script body starts here...
 ```
 
-See [examples/Sample Episode.txt](examples/Sample%20Episode.txt). Long scripts are split automatically. Running the same title again updates the files in its Drive folder instead of making a new one.
+See [examples/Sample Episode.txt](examples/Sample%20Episode.txt). Long scripts are split automatically. Running the same title again for the same client updates the files in its Drive folder instead of making a new one. Two scripts with the same title in one run are refused (the second would replace the first's files), so change one `title:` line or run them separately.
 
 ## Command line
 
 Both apps run the same `scriptcast` core, which also works headless (cron, SSH):
 
 ```sh
-scriptcast run "Sample Episode.txt"                 # the whole pipeline
-scriptcast run --dry-run *.txt                      # check and estimate; spends nothing
-scriptcast run --voice Aria --whatsapp +8801712345678 --no-open ep.txt
+scriptcast run --client "Acme Media" "Sample Episode.txt"   # the whole pipeline
+scriptcast run --client "Acme Media" --dry-run *.txt        # check and estimate; spends nothing
+scriptcast run --client "Acme Media" --voice Aria --whatsapp +8801712345678 --no-open ep.txt
+scriptcast clients                                  # the client folders in Drive
 scriptcast parse ep.txt                             # title, characters, requests
 scriptcast voices | models | quota
 scriptcast auth google                              # connect Drive (browser sign-in)
@@ -66,7 +79,7 @@ scriptcast test whatsapp +8801712345678; scriptcast test email you@example.com
 scriptcast status
 ```
 
-Add `--json` for one JSON event per line (what the apps read). Exit codes: `0` all scripts succeeded, `1` at least one failed, `2` usage or setup error. Secrets are only ever read from stdin or the keychain (macOS Keychain, or the Secret Service: KWallet, GNOME Keyring, KeePassXC). On KDE Plasma, switch on "Use KWallet for the Secret Service interface" in System Settings.
+`--client` is required for every run, dry runs included: a missing or invalid name (empty, a line break or other control character, over 100 characters) stops before anything is called or spent. Add `--json` for one JSON event per line (what the apps read). Exit codes: `0` all scripts succeeded, `1` at least one failed, `2` usage or setup error. Secrets are only ever read from stdin or the keychain (macOS Keychain, or the Secret Service: KWallet, GNOME Keyring, KeePassXC). On KDE Plasma, switch on "Use KWallet for the Secret Service interface" in System Settings.
 
 ## Building from source
 

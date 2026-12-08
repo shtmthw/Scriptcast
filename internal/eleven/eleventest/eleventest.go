@@ -106,6 +106,7 @@ type Server struct {
 	issued     []string
 	violations []string
 	voiceQs    []string
+	requests   int
 }
 
 // VoiceID returns a 20-character voice ID for the n-th fake voice.
@@ -139,8 +140,20 @@ func New(apiKey string) *Server {
 	mux.HandleFunc("GET /v1/models", s.models)
 	mux.HandleFunc("GET /v1/user/subscription", s.subscription)
 	mux.HandleFunc("POST /v1/text-to-speech/{voice_id}", s.tts)
-	s.Server = httptest.NewServer(mux)
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.requests++
+		s.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	}))
 	return s
+}
+
+// Requests returns how many requests of any kind the fake received.
+func (s *Server) Requests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests
 }
 
 // FailCalls makes the given text-to-speech calls (numbered from 1, retries

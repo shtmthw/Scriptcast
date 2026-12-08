@@ -53,6 +53,9 @@ const (
 	CodeWhatsAppAuth       = "whatsapp_auth"
 	CodeWhatsAppTemplate   = "whatsapp_template"
 	CodeSMTPAuth           = "smtp_auth"
+	// CodeClientInvalid is a missing, blank or refused --client name (a
+	// usage error: nothing was called or spent).
+	CodeClientInvalid = "client_invalid"
 )
 
 // Event is one line of --json output. Field order matches docs/PLAN.md.

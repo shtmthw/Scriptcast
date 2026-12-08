@@ -33,6 +33,9 @@ type Drive struct {
 	ChunkSize int64
 	// Log, when set, receives a line for retries, resumes and choices made.
 	Log func(string)
+	// Warn, when set, receives what the user should act on (several client
+	// folders with one name, say). Without it, warnings go to Log.
+	Warn func(string)
 
 	red redactor
 }
@@ -61,6 +64,16 @@ func (d *Drive) now() time.Time {
 func (d *Drive) logf(format string, args ...any) {
 	if d.Log != nil {
 		d.Log(d.red.redact(fmt.Sprintf(format, args...)))
+	}
+}
+
+func (d *Drive) warnf(format string, args ...any) {
+	msg := d.red.redact(fmt.Sprintf(format, args...))
+	switch {
+	case d.Warn != nil:
+		d.Warn(msg)
+	case d.Log != nil:
+		d.Log(msg)
 	}
 }
 
@@ -348,9 +361,11 @@ type File struct {
 	Size           string   `json:"size"`
 	MD5            string   `json:"md5Checksum"`
 	HeadRevisionID string   `json:"headRevisionId"`
+	// Properties are the public custom properties (scriptcast_kind=client).
+	Properties map[string]string `json:"properties,omitempty"`
 }
 
-const fileFields = "id,name,mimeType,parents,createdTime,size,md5Checksum,headRevisionId"
+const fileFields = "id,name,mimeType,parents,createdTime,size,md5Checksum,headRevisionId,properties"
 
 // QueryString quotes s for the Drive q language: backslashes and single
 // quotes are escaped with a backslash.
@@ -419,30 +434,7 @@ func (d *Drive) FindFile(ctx context.Context, folderID, name string) (*File, err
 // CreateFolder makes a folder in parent ("" is the My Drive root). It is
 // not retried on 5xx or network failures: EnsureFolder looks again first.
 func (d *Drive) CreateFolder(ctx context.Context, name, parent string) (*File, error) {
-	const op = "creating the folder"
-	meta := map[string]any{"name": name, "mimeType": FolderMimeType}
-	if parent != "" {
-		meta["parents"] = []string{parent}
-	}
-	body, _ := json.Marshal(meta)
-	v := url.Values{"fields": {fileFields}, "supportsAllDrives": {"true"}}
-	rep, err := d.do(ctx, call{method: http.MethodPost, url: d.apiURL("/files", v), body: body, contentType: "application/json; charset=UTF-8", op: op})
-	if err != nil {
-		var a *APIError
-		if parent != "" && errors.As(err, &a) && a.HTTPStatus == http.StatusNotFound {
-			return nil, &Error{Code: events.CodeDriveError, Err: err, Message: "The Drive parent folder (setting drive_parent_folder) was not found, or Scriptcast cannot see it: " +
-				"with drive.file access Scriptcast sees only folders it created. Clear drive_parent_folder or turn on full Drive access"}
-		}
-		return nil, err
-	}
-	var f File
-	if err := decode(rep, op, &f); err != nil {
-		return nil, err
-	}
-	if f.ID == "" {
-		return nil, &Error{Code: events.CodeDriveError, Message: "Google Drive created the folder but sent no ID"}
-	}
-	return &f, nil
+	return d.createFolder(ctx, name, parent, nil)
 }
 
 // EnsureFolder finds the folder named name in parent or creates it. created

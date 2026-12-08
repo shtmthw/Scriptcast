@@ -169,6 +169,35 @@ func errorsOf(evs []runEvent) []runEvent {
 	return out
 }
 
+// testClient is the --client every run test passes.
+const testClient = "Acme Media"
+
+// clientFolder returns the one client folder directly in parent.
+func (w *world) clientFolder(t *testing.T, parent string) googletest.Item {
+	t.Helper()
+	var out []googletest.Item
+	for _, it := range w.google.Children(parent) {
+		if it.IsClientFolder() {
+			out = append(out, it)
+		}
+	}
+	if len(out) != 1 {
+		t.Fatalf("%d client folders in %s, want 1: %+v", len(out), parent, out)
+	}
+	return out[0]
+}
+
+// titleFolders returns the folders named title in parent.
+func (w *world) titleFolders(parent, title string) []googletest.Item {
+	var out []googletest.Item
+	for _, it := range w.google.Children(parent) {
+		if it.IsFolder() && it.Name == title {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 const sampleScript = `title: Agentic AI Ep 3 - Tool Calling
 voice: Rachel
 model: eleven_multilingual_v2
@@ -185,7 +214,7 @@ Second paragraph. It ends here.
 func TestRunEndToEnd(t *testing.T) {
 	w := newWorld(t, func(c *config.Config) { c.WhatsAppMode = config.WhatsAppCloudAPI })
 	file := w.script("ep3.txt", sampleScript)
-	code, out, errOut := w.h.run("", "run", "--json", file)
+	code, out, errOut := w.h.run("", "run", "--json", "--client", testClient, file)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
@@ -224,12 +253,18 @@ func TestRunEndToEnd(t *testing.T) {
 		t.Errorf("local MP3: %v", err)
 	}
 
-	// Drive: one folder named after the title with the MP3 and the script.
+	// Drive: the client folder, and in it one folder named after the title
+	// with the MP3 and the script.
+	client := w.clientFolder(t, googletest.RootID)
+	if client.Name != testClient || res.Client != testClient || res.ClientFolderID != client.ID || len(client.Permissions) != 0 {
+		t.Fatalf("client folder %+v, result client %q %q", client, res.Client, res.ClientFolderID)
+	}
+	if n := len(w.google.Children(googletest.RootID)); n != 1 {
+		t.Errorf("%d items at the root, want only the client folder", n)
+	}
 	var folder googletest.Item
-	for _, it := range w.google.Children(googletest.RootID) {
-		if it.IsFolder() && it.Name == title {
-			folder = it
-		}
+	if fs := w.titleFolders(client.ID, title); len(fs) == 1 {
+		folder = fs[0]
 	}
 	if folder.ID == "" || res.FolderID != folder.ID || res.FolderURL != google.FolderURL(folder.ID) || !res.FolderCreated {
 		t.Fatalf("folder %+v, result %+v", folder, res)
@@ -287,16 +322,11 @@ func TestRunTwiceUpdatesInsteadOfDuplicating(t *testing.T) {
 	w := newWorld(t, nil)
 	file := w.script("ep.txt", "title: Same Title\nvoice: Rachel\n---\nHello there.\n")
 	for i := range 2 {
-		if code, out, errOut := w.h.run("", "run", "--json", file); code != 0 {
+		if code, out, errOut := w.h.run("", "run", "--json", "--client", testClient, file); code != 0 {
 			t.Fatalf("run %d: exit %d\n%s\n%s", i+1, code, out, errOut)
 		}
 	}
-	var folders []googletest.Item
-	for _, it := range w.google.Children(googletest.RootID) {
-		if it.IsFolder() && it.Name == "Same Title" {
-			folders = append(folders, it)
-		}
-	}
+	folders := w.titleFolders(w.clientFolder(t, googletest.RootID).ID, "Same Title")
 	if len(folders) != 1 {
 		t.Fatalf("%d folders", len(folders))
 	}
@@ -316,7 +346,7 @@ func TestRunBatchCarriesOnAfterAFailure(t *testing.T) {
 	bad := w.script("two.txt", "voice: Nobody At All\n---\nSecond script.\n")
 	missing := filepath.Join(w.dir, "missing.txt")
 	good2 := w.script("three.txt", "voice: Aria\n---\nThird script.\n")
-	code, out, _ := w.h.run("", "run", "--json", good1, bad, missing, good2)
+	code, out, _ := w.h.run("", "run", "--json", "--client", testClient, good1, bad, missing, good2)
 	if code != 1 {
 		t.Fatalf("exit %d, want 1", code)
 	}
@@ -346,7 +376,7 @@ func TestRunChecksGoogleBeforeSpendingCredits(t *testing.T) {
 	// The refresh token was revoked; the access token has expired.
 	tok := &google.Token{AccessToken: "ya29.expired", RefreshToken: "1//revoked-refresh-token", Expiry: time.Now().Add(-time.Hour), Scope: googletest.ScopeDriveFile, ClientID: cliGoogleClientID}
 	w.h.setSecret(secrets.GoogleToken, tok.JSON())
-	code, out, _ := w.h.run("", "run", "--json", file)
+	code, out, _ := w.h.run("", "run", "--json", "--client", testClient, file)
 	evs := runEvents(t, out)
 	errs := errorsOf(evs)
 	if code != 1 || len(errs) != 1 || errs[0].Code != "google_reauth" || errs[0].Step != "parse" {
@@ -371,7 +401,7 @@ func TestRunUpfrontSetupErrors(t *testing.T) {
 			w := newWorld(t, nil)
 			tc.setup(w)
 			file := w.script("ep.txt", "voice: Rachel\n---\nText.\n")
-			code, out, _ := w.h.run("", "run", "--json", file)
+			code, out, _ := w.h.run("", "run", "--json", "--client", testClient, file)
 			errs := errorsOf(runEvents(t, out))
 			if code != 2 || len(errs) != 1 || errs[0].Code != tc.code {
 				t.Errorf("exit %d, errors %+v", code, errs)
@@ -385,7 +415,7 @@ func TestRunDeliverySetupFailsOnlyScriptsThatNeedIt(t *testing.T) {
 	_ = w.h.mem.Delete(context.Background(), secrets.WhatsAppToken)
 	withWA := w.script("a.txt", "voice: Rachel\nwhatsapp: +8801712345678\n---\nA.\n")
 	without := w.script("b.txt", "voice: Rachel\n---\nB.\n")
-	code, out, _ := w.h.run("", "run", "--json", withWA, without)
+	code, out, _ := w.h.run("", "run", "--json", "--client", testClient, withWA, without)
 	evs := runEvents(t, out)
 	errs := errorsOf(evs)
 	if code != 1 || len(errs) != 1 || *errs[0].Job != 0 || errs[0].Code != "whatsapp_auth" || errs[0].Step != "parse" {
@@ -404,7 +434,7 @@ func TestRunFlagsAndClickToChat(t *testing.T) {
 	var opened []string
 	w.h.open = func(u string) error { opened = append(opened, u); return nil }
 	file := w.script("ep.txt", sampleScript)
-	code, out, errOut := w.h.run("", "run", "--json", "--voice", "Aria", "--model", "eleven_flash_v2_5",
+	code, out, errOut := w.h.run("", "run", "--json", "--client", testClient, "--voice", "Aria", "--model", "eleven_flash_v2_5",
 		"--whatsapp", "+447700900123, 01812345678", "--email", "boss@example.com", file)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
@@ -438,7 +468,7 @@ func TestRunFlagsAndClickToChat(t *testing.T) {
 
 	// --no-open and an empty --whatsapp/--email clear the header's lists.
 	opened = nil
-	code, out, _ = w.h.run("", "run", "--json", "--no-open", "--email=", file)
+	code, out, _ = w.h.run("", "run", "--json", "--client", testClient, "--no-open", "--email=", file)
 	res = results(runEvents(t, out))[0]
 	if code != 0 || len(opened) != 0 || len(res.Deliveries) != 1 || res.Deliveries[0].Status != "skipped" || !strings.Contains(res.Deliveries[0].Detail, "https://wa.me/8801712345678") {
 		t.Errorf("exit %d, opened %q, deliveries %+v", code, opened, res.Deliveries)
@@ -449,7 +479,7 @@ func TestRunDeliveryFailureIsReported(t *testing.T) {
 	w := newWorld(t, func(c *config.Config) { c.WhatsAppMode = config.WhatsAppCloudAPI })
 	w.wa.Templates = nil // not approved yet
 	file := w.script("ep.txt", sampleScript)
-	code, out, _ := w.h.run("", "run", "--json", file)
+	code, out, _ := w.h.run("", "run", "--json", "--client", testClient, file)
 	evs := runEvents(t, out)
 	errs := errorsOf(evs)
 	if code != 1 || len(errs) != 1 || errs[0].Step != "deliver" || errs[0].Code != "whatsapp_template" || !strings.Contains(errs[0].Message, "+8801712345678") {
@@ -464,14 +494,17 @@ func TestRunDeliveryFailureIsReported(t *testing.T) {
 func TestRunDryRun(t *testing.T) {
 	w := newWorld(t, nil)
 	file := w.script("ep.txt", sampleScript)
-	code, out, errOut := w.h.run("", "run", "--json", "--dry-run", file)
+	code, out, errOut := w.h.run("", "run", "--json", "--client", testClient, "--dry-run", file)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
 	evs := runEvents(t, out)
 	res := results(evs)[0]
-	if !res.DryRun || res.VoiceID != eleventest.VoiceID(1) || res.Requests != 1 || res.FolderURL != "" {
+	if !res.DryRun || res.VoiceID != eleventest.VoiceID(1) || res.Requests != 1 || res.FolderURL != "" || res.Client != testClient || res.ClientFolderID != "" {
 		t.Errorf("result %+v", res)
+	}
+	if strings.Contains(out, "client_folder_id") {
+		t.Error("a dry run reports client_folder_id")
 	}
 	if got := stepStates(evs, 0); !slices.Equal(got, []string{"parse:running", "parse:done", "tts:skipped", "drive:skipped", "deliver:skipped"}) {
 		t.Errorf("steps %q", got)
@@ -484,7 +517,7 @@ func TestRunDryRun(t *testing.T) {
 	}
 	// Without a key it still parses.
 	_ = w.h.mem.Delete(context.Background(), secrets.ElevenLabsAPIKey)
-	if code, out, _ := w.h.run("", "run", "--json", "--dry-run", file); code != 0 || !strings.Contains(out, "voices and credits are not checked") {
+	if code, out, _ := w.h.run("", "run", "--json", "--client", testClient, "--dry-run", file); code != 0 || !strings.Contains(out, "voices and credits are not checked") {
 		t.Errorf("no key: exit %d %s", code, out)
 	}
 }
@@ -492,11 +525,11 @@ func TestRunDryRun(t *testing.T) {
 func TestRunHumanOutput(t *testing.T) {
 	w := newWorld(t, nil)
 	file := w.script("ep.txt", "title: Human Title\nvoice: Rachel\nemail: editor@example.com\n---\nText.\n")
-	code, out, errOut := w.h.run("", "run", file)
+	code, out, errOut := w.h.run("", "run", "--client", testClient, file)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
-	for _, want := range []string{"Human Title\n", "  Folder:    https://drive.google.com/drive/folders/", "  MP3:       ", "  Shared:    editor@example.com can view", "  Email:     editor@example.com sent: Drive share invite"} {
+	for _, want := range []string{"Human Title\n", "  Drive:     Acme Media / Human Title\n", "  Folder:    https://drive.google.com/drive/folders/", "  MP3:       ", "  Shared:    editor@example.com can view", "  Email:     editor@example.com sent: Drive share invite"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, out)
 		}
@@ -611,7 +644,7 @@ func TestRunSIGTERMDuringTTS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "run", "--json", file)
+	cmd := exec.Command(os.Args[0], "run", "--json", "--client", testClient, file)
 	cmd.Env = env
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -691,7 +724,7 @@ func TestRunTenMinuteHindiScript(t *testing.T) {
 		}
 	}
 	file := w.script("long.txt", b.String())
-	code, out, errOut := w.h.run("", "run", "--json", file)
+	code, out, errOut := w.h.run("", "run", "--json", "--client", testClient, file)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
@@ -723,7 +756,7 @@ func TestRunTenMinuteHindiScript(t *testing.T) {
 
 	// The same script on multilingual v2: stitched, no language_code.
 	before := len(w.eleven.Calls())
-	if code, out, errOut := w.h.run("", "run", "--json", "--model", "eleven_multilingual_v2", file); code != 0 {
+	if code, out, errOut := w.h.run("", "run", "--json", "--client", testClient, "--model", "eleven_multilingual_v2", file); code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
 	calls = w.eleven.Calls()[before:]

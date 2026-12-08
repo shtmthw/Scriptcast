@@ -328,6 +328,9 @@ class MainWindow(QMainWindow):
         self.credits = None
         self.wa_prefill = ""
         self.em_prefill = ""
+        # The client's name for --client (the core requires it). Phase 12
+        # replaces this attribute with the Client field.
+        self.client = ""
         self.run_core = None
         self.job_count = 0
         self.current_job = None
@@ -681,6 +684,8 @@ class MainWindow(QMainWindow):
             args.append("--whatsapp=" + self.whatsapp.text())
         if self.email.text() != self.em_prefill:
             args.append("--email=" + self.email.text())
+        if self.client:
+            args.append("--client=" + self.client)
         args.append("--")
         args += [p["file"] for p in self.previews]
         return args

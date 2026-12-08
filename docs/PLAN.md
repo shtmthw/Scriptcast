@@ -10,7 +10,7 @@ The four steps, from the handwritten flow:
 
 1. **Input:** a script `.txt` plus the recipient's WhatsApp number or email.
 2. **Voice:** the script runs through the user's ElevenLabs account, with the voice named in the file or picked in the GUI.
-3. **Drive:** the MP3 and the script go into a new or existing Drive folder named after the script's title (title = video/topic).
+3. **Drive:** the MP3 and the script go into a new or existing Drive folder named after the script's title (title = video/topic), inside the client's folder (added in Phase 11; see "Client folders").
 4. **Deliver:** the folder link goes to the WhatsApp number or email.
 
 Primary users are the agency's editors on Macs, who are not developers. So: a prebuilt app with no Xcode needed, plain-language errors, and every account connected from a Settings window.
@@ -99,6 +99,8 @@ Each script runs four steps in order. A failure stops that script, names the fai
    - Read the file and parse the header (previous section). Count characters as Unicode code points, then check that count against the character-cost header ElevenLabs returns.
    - Normalise recipients. A number starting with `0` needs the "Default country code" setting (for example `880`). Without it, fail with a message that says exactly that.
    - Before spending credits, show an estimate: characters, number of requests, credits left (`GET /v1/user/subscription`; skip quietly if the key lacks permission).
+   - A title already used by an earlier script of the same run (ignoring case) fails here: both would land in `<client>/<title>`.
+   - After the Google check, find or create the client folder (once per run, then cached; see Drive below), so a Drive problem costs no credits.
 2. **Voiceover (ElevenLabs)**
    - Resolve the voice. A 20-character ID is used as is. A name is matched case-insensitively against the account's voices: exact, then the part before `" - "`, then a unique prefix. Ambiguous names fail and list the matches.
    - Split the text under the model's per-request limit, capped at 5,000 characters per request for steadier calls. Split on paragraphs, then sentence ends (`.` `!` `?` and the danda `।`), then words.
@@ -106,11 +108,12 @@ Each script runs four steps in order. A failure stops that script, names the fai
    - Retry 429 and 5xx up to 3 times with backoff, honouring `Retry-After`. A 401 means a bad API key.
    - Join the chunks: drop ID3 tags and the Xing/Info/VBRI header frame from each chunk, then concatenate the audio frames. Otherwise some players report only the first chunk's length.
    - Save `<title>.mp3` next to the script (setting, on by default).
-3. **Drive**
-   - Find the folder by exact name under the configured parent (default: My Drive root), or create it.
+3. **Drive** (layout `<parent>/<client>/<title>/`, from Phase 11; see "Client folders")
+   - The client folder: a folder directly under the configured parent (default: My Drive root), not in the trash, tagged with the public Drive property `scriptcast_kind=client`, whose name matches the run's `--client` ignoring case and white space. All tagged folders under the parent are listed (every page) and the oldest match is used, with a warning when there are several. None: create it with the tag. Untagged folders never count. It is looked up once per run, in the parse step, and never shared.
+   - Find the title folder by exact name inside the client folder, or create it. When a run creates it and a folder with the same title sits directly under the parent (from before client folders), warn that the link is new; the old folder is left alone.
    - Upload `<title>.mp3` and `<title>.txt` with resumable upload. If a file of that name is already in the folder, add a new revision instead of a duplicate.
-   - Share by setting. Default `auto`: each email recipient gets viewer access; if any WhatsApp recipient exists, also turn on "anyone with the link can view", because a phone number has no Google identity. Other modes: `anyone_with_link`, `private`.
-   - Output: folder ID and `https://drive.google.com/drive/folders/<id>`.
+   - Share by setting, on the title folder only. Default `auto`: each email recipient gets viewer access; if any WhatsApp recipient exists, also turn on "anyone with the link can view", because a phone number has no Google identity. Other modes: `anyone_with_link`, `private`.
+   - Output: the client folder's name and ID, and the title folder's ID and `https://drive.google.com/drive/folders/<id>` (the link that is sent).
 4. **Deliver**
    - Email, default: a Drive share invite. The permission call with `sendNotificationEmail=true` and a custom message makes Google send the email, so no mail setup or extra scope is needed. Optional SMTP mode sends a custom email instead.
    - WhatsApp: Cloud API template (fully automatic) or click-to-chat (WhatsApp opens with the message typed; the user presses Send). See the WhatsApp section.
@@ -201,6 +204,7 @@ These facts were checked against vendor docs on the date above. Rows marked **ve
 | Google | Drive v3: simple and multipart uploads are for files of 5 MB or less; resumable above that (the core always uses resumable). A 10-minute MP3 at 128 kbps is 9.6 MB. The session URI comes back in `Location` and lasts a week. Chunks are multiples of 256 KiB. `308 Resume Incomplete` has a `Range` header and no `Location`, so it is not a redirect. After an interruption, `PUT` with `Content-Range: bytes */TOTAL` asks for the status; 404 means start again. A new revision is `PATCH /upload/drive/v3/files/{id}?uploadType=resumable`. Checked Dec 8, 2026. | [Upload file data](https://developers.google.com/workspace/drive/api/guides/manage-uploads), [files.update](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/update) |
 | Google | `about.get` requires `fields`. In `q`, escape `'` as `\'` and `\` as `\\`. `permissions.create`: `sendNotificationEmail` defaults to true for users and groups and is not allowed for `anyone`; `allowFileDiscovery` applies only to `anyone`/`domain`. `supportsAllDrives=true` is required on files.* and permissions.* for shared-drive items; the core sends it on every call. Checked Dec 8, 2026. | [about.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/about/get), [Search terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms), [permissions.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/permissions/create), [Shared drives](https://developers.google.com/workspace/drive/api/guides/enable-shareddrives) |
 | Google | The `'root' in parents` alias for the My Drive root is not in the current search docs. Sharing with an address that has no Google account fails unless a notification email is sent (`invalidSharingRequest`). **verify live** (both from memory; the first is covered by `TestLiveTwoRunsSameTitle`) | From memory |
+| Google | Custom properties (Phase 11): `properties` is visible to all apps, `appProperties` only to the app that set it. Search with `properties has { key='k' and value='v' }`. Limits: 124 bytes per property (key plus value, UTF-8), 30 public properties per file. files.list: `pageSize` at most 1000; the service "may return fewer than this value"; keep reading while `nextPageToken` is present, and Google's examples list `nextPageToken` in `fields`. Checked Dec 8, 2026. Not confirmed in the docs read: that files.create takes `properties` (the guide's examples use files.update), and whether `nextPageToken` comes back when `fields` leaves it out (the core asks for it). **verify live** with `TestLiveTwoRunsSameTitle`, which now creates a tagged client folder and finds it again through the property query | [Search terms](https://developers.google.com/workspace/drive/api/guides/ref-search-terms), [Custom properties](https://developers.google.com/workspace/drive/api/guides/properties), [files.list](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list), [Search for files](https://developers.google.com/workspace/drive/api/guides/search-files) |
 | Meta | Template-only outside the 24-hour window, + country code in `to`, per-message billing: see the WhatsApp section. | [Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages) |
 | Meta | `POST https://graph.facebook.com/<version>/<phone-number-id>/messages`, `Authorization: Bearer <token>`, JSON body with `messaging_product`, `recipient_type: individual`, `to`, `type: template`, `template.name`, `template.language.code`, `template.components[].parameters[]` (`type: text`, positional). Success: `contacts[].input`/`wa_id` and `messages[].id` (`wamid…`), plus `message_status` only for paced templates; it means accepted, not delivered (delivery comes by webhook). The send-messages examples now use `v27.0`; the core's default stays `v26.0` (a setting). Checked Dec 8, 2026. | [Sending messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages), [Template fundamentals](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/overview) |
 | Meta | Errors: `{"error":{"message","type","code","error_data":{"details"},"fbtrace_id"}}`; build on `code` (`error_subcode` is deprecated). Codes the core maps: 0, 3, 10, 190, 200–299, 131005, 131045, 133010 and 100 "does not exist" → `whatsapp_auth`; 132000, 132001, 132005, 132007, 132012, 132015, 132016 → `whatsapp_template`; 131021 → `phone_invalid`. Docs say retry 4, 80007, 130429, 131000, 131056 (the core retries these and a bare 429, 3 times); nothing else is retried, since a lost answer may mean the message went out. Checked Dec 8, 2026. | [Error codes](https://developers.facebook.com/documentation/business-messaging/whatsapp/support/error-codes) |
@@ -212,7 +216,8 @@ The `scriptcast` binary is the only thing that touches the network or the keycha
 
 | Command | Purpose |
 |---|---|
-| `scriptcast run [--voice V] [--model M] [--whatsapp N,…] [--email A,…] [--dry-run] [--no-open] [--json] FILE…` | Run the pipeline on one or more scripts |
+| `scriptcast run --client NAME [--voice V] [--model M] [--whatsapp N,…] [--email A,…] [--dry-run] [--no-open] [--json] FILE…` | Run the pipeline on one or more scripts, filed under the client's Drive folder. `--client` is required, for `--dry-run` too; the apps pass `--client=<name>` before `--` |
+| `scriptcast clients [--json]` | The client folders under the Drive parent, sorted by name ignoring case (the apps' suggestions). Data: `{"clients":[{"name","id","url"}]}` |
 | `scriptcast parse FILE… [--json]` | Title, header values, characters, request count, warnings (GUI preview); one result per file |
 | `scriptcast voices --json` · `models --json` · `quota --json` | Fill the pickers and the credits line |
 | `scriptcast auth google [--client-json PATH] [--json]` · `auth google --logout` | Connect or disconnect Drive |
@@ -222,7 +227,7 @@ The `scriptcast` binary is the only thing that touches the network or the keycha
 | `scriptcast test whatsapp NUMBER [--json]` · `test email ADDRESS [--json]` | Send a test message through the configured mode |
 | `scriptcast version` | Version and commit |
 
-Exit codes: `0` all scripts succeeded, `1` at least one failed, `2` usage or config error. SIGTERM cancels cleanly within 2 seconds (the GUI Cancel button).
+Exit codes: `0` all scripts succeeded, `1` at least one failed, `2` usage or config error (including `client_invalid`). SIGTERM cancels cleanly within 2 seconds (the GUI Cancel button).
 
 Events, one per line:
 
@@ -231,13 +236,14 @@ Events, one per line:
 {"type":"warning","message":"No Secret Service found; secrets are in a 0600 file"}
 {"type":"auth_url","url":"https://accounts.google.com/o/oauth2/v2/auth?..."}
 {"type":"error","job":0,"step":"drive","code":"google_reauth","message":"Google connection expired, reconnect in Settings"}
-{"type":"result","job":0,"data":{"title":"...","folder_url":"...","mp3_path":"...","characters":4213,"deliveries":[{"channel":"whatsapp","to":"+8801712345678","status":"sent","detail":"wamid..."}]}}
+{"type":"result","job":0,"data":{"title":"...","client":"Acme Media","client_folder_id":"...","folder_url":"...","mp3_path":"...","characters":4213,"deliveries":[{"channel":"whatsapp","to":"+8801712345678","status":"sent","detail":"wamid..."}]}}
 {"type":"done","ok":true}
 ```
 
 - `type`: `step`, `log`, `warning`, `auth_url`, `error`, `result`, `done`.
 - `step`: `parse`, `tts`, `drive`, `deliver`. `state`: `pending`, `running`, `done`, `failed`, `skipped`.
-- Error `code` values the GUIs map to buttons: `eleven_auth`, `eleven_quota`, `voice_not_found`, `google_not_connected`, `google_reauth`, `drive_error`, `phone_invalid`, `whatsapp_auth`, `whatsapp_template`, `smtp_auth`.
+- Error `code` values the GUIs map to buttons: `eleven_auth`, `eleven_quota`, `voice_not_found`, `google_not_connected`, `google_reauth`, `drive_error`, `phone_invalid`, `whatsapp_auth`, `whatsapp_template`, `smtp_auth`, `client_invalid` (Phase 11: a missing, blank or refused `--client`; job-less, exit 2, nothing called).
+- `run` results carry `client` (the client folder's actual name; in a dry run, the normalised name typed) and `client_folder_id` (left out in a dry run). `folder_url` is the title folder.
 - No event ever contains a secret. Redact tokens out of upstream error bodies.
 
 Config file: `~/Library/Application Support/Scriptcast/config.json` on macOS, `~/.config/scriptcast/config.json` on Arch. Mode 0600. Keys: `eleven_model`, `eleven_voice`, `eleven_output_format`, `google_client_id`, `drive_parent_folder`, `drive_full_access`, `share_mode`, `save_local_copy`, `whatsapp_mode`, `wa_phone_number_id`, `wa_template`, `wa_template_lang`, `wa_api_version`, `default_country_code`, `email_mode`, `smtp_host`, `smtp_port`, `smtp_user`, `smtp_from`, `message_template`.
@@ -400,6 +406,123 @@ If the phase is too big to finish cleanly in one session, stop at a point where 
 - **Phase 9: installer, releases, docs.** `install.sh`, `release.yml`, README and `docs/SETUP.md`.
   *Done when:* tag `v0.1.0` produces a release with four assets plus `SHA256SUMS`; the one-liner installs on a fresh macOS user account and on Arch.
 - **Phase 10: hardening.** Fuzz the parser, walk the security checklist, and do a real agency run with a 10-minute Hindi script.
+- **Phases 11 and 12: client folders.** The core, then the Client field in both apps. See "Client folders" below.
+
+## Client folders (Phases 11 and 12)
+
+Added 2026-12-08. **Approved by the owner:** the CLI and event-schema changes listed in this section. This covers CLAUDE.md's "ask before changing the CLI contract or event schema" for exactly these changes and nothing else.
+
+Work on a branch `client-folders` made from `Development`. Merge it into `Development` only after Phase 12 passes. Between the two phases the apps can't run yet (the core requires `--client`, and the field arrives in Phase 12). Never tag a release from the branch.
+
+### Drive layout
+
+```text
+<drive_parent_folder, or My Drive>/
+└── <client>/                  private: never shared, never sent
+    └── <title>/               the link sent to editors; shared by share_mode
+        ├── <title>.mp3
+        └── <title>.txt
+```
+
+### Rules
+
+1. **Where the client comes from.** One "Client" field per run in each app, applying to every script in the run. CLI: `run --client NAME`, required for real runs and for `--dry-run`. A missing, blank or invalid name is a usage error: exit 2, a job-less error event with code `client_invalid`, and no network call, so nothing is spent.
+2. **Normalising the name.** Trim it and collapse each run of whitespace into one space. Reject it if it is empty, holds any control character (including U+0085, U+2028 and U+2029), or is longer than 100 characters. Use the normalised form everywhere.
+   - *Exact rule, as built in Phase 11 (`google.NormalizeClientName`; the apps must match it in Phase 12):* first reject text that is not valid UTF-8, and any control character (Unicode Cc, which covers U+0000–U+001F, U+007F and U+0080–U+009F, so U+0085 too) **except tab**, plus U+2028 and U+2029. Then split on Unicode white space (Go `unicode.IsSpace`: space, tab, U+00A0, U+1680, U+2000–U+200A, U+202F, U+205F, U+3000) and join the pieces with one ASCII space, which also trims. Reject an empty result, and one longer than 100 code points. So a tab collapses like a space, and a line break is refused.
+3. **Which folder is a client folder.** A folder directly under the parent, not in the trash, carrying the Drive custom property `scriptcast_kind=client`. Use public `properties`, not `appProperties`, so the tag survives switching the OAuth client.
+   - Match names case-insensitively after normalising (`strings.EqualFold`). The standard library has no Unicode NFC, so names that differ only by Unicode normalisation won't match. Note that in a code comment.
+   - Several matches: use the oldest one and emit a warning.
+   - No match: create the folder with the property.
+   - A folder without the property is never a client folder, even if the name matches. That covers old top-level title folders and folders the user made by hand.
+4. **Title folder.** Find or create it by exact name inside the client folder, as today. Files and revisions behave as today. The local MP3 still goes next to the script.
+5. **Sharing.** Share permissions and Drive invites go on the title folder only. The client folder never gets a permission. The fake fails the test (records a violation) if one is ever created.
+6. **When the client folder is looked up.** Once per run, right after the existing `connectDrive` check in the first job's parse step and before any voiceover, then cached. A failure there fails every job at parse with Google's error code. That costs no credits.
+7. **Duplicate titles in one run.** If two scripts in a run have the same title (case-insensitive, after trimming), every one after the first fails at parse, before any credits. Message: `Another script in this run is also titled "<title>": both would use the folder <client>/<title> and the later one would replace the earlier one's files. Change one title: line, or run them separately.` Running the same title again in a *later* run still updates its folder, as today.
+8. **Old folders.** Top-level `<title>` folders from before this change stay as they are; nothing moves them. When a run *creates* `<client>/<title>`, check whether a folder with that title sits directly under the parent. If one does, warn: `An older folder "<title>" exists outside any client; this run uses <client>/<title>, so the link is new.`
+
+### Contract changes (edit "Core CLI contract" to match)
+
+- `scriptcast run --client NAME [other flags] FILE…`. The apps pass `--client=<name>` (the `=` form), before `--`.
+- New command: `scriptcast clients [--json]`. It lists the client folders under the parent.
+  - Result data: `{"clients":[{"name":"Acme Media","id":"…","url":"https://drive.google.com/drive/folders/…"}]}`, sorted case-insensitively.
+  - The list is paginated with `nextPageToken` and `pageSize` 100. The existing `search` reads only one page of 10, so add a paginated variant.
+  - Google not connected: `google_not_connected`, exit 2. Expired token: `google_reauth`, exit 1.
+- Result data of `run` gains `client` and `client_folder_id`.
+  - `client` is the client folder's actual name. When the typed name matched with different case, it's the existing name.
+  - A dry run sets `client` to the normalised name and leaves `client_folder_id` out.
+  - These are new keys only. Older app builds ignore them.
+- New error code: `client_invalid`.
+- Also update in PLAN.md: the Drive step in "The flow of each step", the events list, and the result example. In README.md: "Command line" and the Drive description.
+
+### Phase 11: core
+
+Likely files: `internal/google/drive.go` and `publish.go`; `internal/google/googletest/googletest.go` and `query.go`; `internal/pipeline/pipeline.go`; `internal/events/events.go`; `cmd/scriptcast/run.go`, a new `cmd/scriptcast/clients.go`, and `app.go` (register the command and its help line). Also two small test-only changes so the apps' test hooks pass the flag:
+- `macos/Sources/Snapshots.swift`: add `--client "Self Test"` to SelfTest's dry run.
+- `linux/scriptcast_gui.py`: a `self.client` attribute, passed as `--client=…` when set. `linux/test_gui.py` sets it, and its expected argument lists include it.
+
+What to build:
+- In Drive: create folders with `properties`, a paginated folder listing, and `EnsureClientFolder(ctx, name, parent)` following rule 3. `PublishRequest` gains `Client`; `PublishResult` gains `ClientFolderID` and `ClientName`. Publish does client folder, then title folder, then uploads, then sharing (title folder only).
+- In the Google fake: store `properties` on create and return them in listings. Support `properties has { key='…' and value='…' }` in the query parser. Record a violation if `permissions.create` targets a folder tagged `scriptcast_kind=client`.
+- In the pipeline: add `Options.Client`, cache the client folder lookup (rule 6), add the duplicate-title guard (rule 7) and the old-folder warning (rule 8), and fill the result fields.
+
+*Done when:*
+- Table tests cover the name rules: spaces, tabs, case, control characters, U+0085, empty, 100 and 101 characters.
+- Drive tests cover:
+  - an exact match;
+  - a match that differs in case (the existing folder is reused, with a log line);
+  - no match (a folder is created with the property);
+  - a same-named folder *without* the property (ignored, and a new client folder created);
+  - two matches (the oldest is used, with a warning);
+  - more than 10 clients (the listing paginates).
+- An end-to-end test against all the fakes runs `--client "Acme Media"` with two scripts that have different titles. It produces `Parent/Acme Media/{T1,T2}/{.mp3,.txt}`, both links point at the title folders, and permissions and invites land only on title folders. A second run with `--client "  acme   media "` reuses the same client folder. With `drive_parent_folder` set, the client folder sits under it.
+- CLI tests:
+  - No `--client`, `--client=`, or `--client` with a control character gives exit 2 and `client_invalid`, with zero calls to the ElevenLabs and Google fakes. This holds for `--dry-run` too.
+  - `clients --json` lists only tagged folders under the parent, sorted. Without Google it gives `google_not_connected`.
+- The duplicate-title test: two scripts titled "Ep 5" in one run. The second fails at parse, the fake ElevenLabs sees exactly one text-to-speech job, and the exit code is 1.
+- `go vet ./...`, `gofmt -l .` (empty) and `go test -race ./...` pass. The CI macOS self-test passes, and so do the Linux GUI tests with the real core.
+- PLAN.md (contract, events, Drive step) and README are updated, and docs/PROGRESS.md has its entry.
+
+### Phase 12: Client field in both apps
+
+**macOS** (`AppState.swift`, `MainView.swift`, `Core.swift`, `Snapshots.swift`):
+- State and types:
+  - `@Published var client = ""` and `@Published var clients: [ClientFolder] = []`.
+  - New types: `ClientFolder` (name, id, url) and `ClientsData` (clients).
+  - `RunResult` gains `client: String?` and `clientFolderId: String?`.
+- Main window: a "Client" section directly under Scripts.
+  - A `TextField` (prompt "Client name, e.g. Acme Media") plus a `Menu` (chevron) listing `clients`. Picking one fills the field. The menu is disabled when the list is empty.
+  - A caption under the field uses the same normalising and case-insensitive match as the core:
+    - Empty: "The link goes to Drive folder <client> / <title>."
+    - Matches an existing folder: "Existing client folder." If the case differs: "Uses the existing folder "Acme Media"."
+    - No match, with the list loaded: "New client: this folder is created on the first run."
+    - List not available (Google not connected, or the call failed): no caption about whether it exists.
+- Run and Check are disabled while the normalised client is empty, with help text "Type the client name". The field is disabled while running.
+- Run arguments add `--client=<client>` before `--`.
+- The field keeps its value while the app is open. It is **not** saved across launches, so each session starts empty and a new client can't inherit the last one's name.
+- `refreshClients()` runs `clients --json`:
+  - on launch, when `status.connected.google` is true;
+  - after Connect Google succeeds;
+  - after each real (not dry) run.
+
+  On failure, set `clients = []` and add a log line. No error banner.
+- Result card: the heading shows "<client> / <title>".
+- SelfTest: `clients --json` without Google gives exit 2 and `google_not_connected`. The dry run's result has `client == "Self Test"`.
+- Snapshots: the demo state has client "Acme Media" and two suggestions. Check the main-window screenshot in the CI log.
+
+**Linux** (`linux/scriptcast_gui.py`, `linux/test_gui.py`):
+- An editable `QComboBox` filled from `clients --json`, with the same caption, the same rules for disabling Run and Check, `--client=` before `--`, the same refresh points, and no saving across launches. Replace Phase 11's `self.client` attribute with the widget.
+- Tests: the fake core's `clients` answer fills the combo box. Run and Check are disabled when the field is empty or only spaces. The run arguments include `--client=Acme Media` before `--`. The real-core test passes with the field set.
+
+*Done when:*
+- Every CI job is green, and the screenshots show the Client field.
+- Owner checks on a Mac with a real Drive:
+  1. A run with a new client creates `Parent/<client>/<title>`.
+  2. A second run with the client typed in different case reuses that folder.
+  3. After the run, the client appears in the menu.
+  4. The editor's link opens the title folder.
+  5. Signed in as a different Google account, the client folder itself won't open.
+
+**Prompt for each phase** (as usual): Read docs/PLAN.md, CLAUDE.md and docs/PROGRESS.md. Implement Phase N only. Write the tests named in "Done when" first, make them pass, then stop and hand off as CLAUDE.md says.
 
 ## Security checklist
 

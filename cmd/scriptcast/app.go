@@ -73,6 +73,7 @@ func commands() []command {
 		{"secret", "scriptcast secret set NAME        (the value is read from stdin)\n  scriptcast secret delete NAME", cmdSecret},
 		{"run", runUsage, cmdRun},
 		{"parse", parseUsage, cmdParse},
+		{"clients", clientsUsage, cmdClients},
 		{"voices", "scriptcast voices [--json]", cmdVoices},
 		{"models", "scriptcast models [--json]", cmdModels},
 		{"quota", "scriptcast quota [--json]", cmdQuota},

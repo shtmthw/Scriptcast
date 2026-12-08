@@ -554,3 +554,97 @@ Built in the same session as Phase 5, after the owner made the end-of-phase hand
 - `gofmt -l .` clean; `go vet ./...` clean for linux/amd64 and darwin/arm64.
 - `go test -race ./...` passes.
 - `linux/test_gui.py`: 10 pass, with the real core.
+
+## 2026-12-08 · Phase 11: client folders, core · done (the CI macOS self-test and the live Drive check are the owner's)
+
+On branch `client-folders`, made from `Development`. Not committed or pushed. The CLI and event changes are the ones PLAN.md "Client folders" lists as approved.
+
+**Files changed**
+- New `internal/google/clients.go`:
+  - `NormalizeClientName` and `ClientNameError` (rule 2), `SameClient` (rule 3 matching; the comment notes there is no NFC).
+  - `ListClientFolders`: every tagged folder under the parent, read page by page (`searchAll`: `pageSize` 100, `nextPageToken` in `fields`, stops on a repeated token or after 100 pages).
+  - `EnsureClientFolder`: oldest match plus a warning; a log line when the case differs; otherwise creates the folder with `properties: {scriptcast_kind: client}`, checking again after a create whose result is unknown, as `EnsureFolder` does.
+  - `createFolder` takes properties; `CreateFolder` now calls it.
+- `internal/google/drive.go`: `File.Properties` (and `properties` in `fileFields`), `Drive.Warn` (falls back to `Log`).
+- `internal/google/publish.go`: `PublishRequest.Client` and `ClientFolder` (a folder already found is not looked up again); `PublishResult.ClientFolderID`, `ClientName` and `Warnings`. Order: client folder, title folder, uploads, sharing on the title folder only. Rule 8's warning comes back in `Warnings`.
+- `internal/google/googletest/`:
+  - `Item.Properties`, stored on create and returned in listings; `IsClientFolder`.
+  - `properties has { key='…' and value='…' }` in the query parser.
+  - files.list pages with `pageToken`; `nextPageToken` comes back only when `fields` asks for it.
+  - `MaxPageSize` returns short pages, the way Drive may. `RepeatPageToken` simulates a broken server.
+  - A violation when `permissions.create` (share or invite) targets a client folder, and when a property breaks Drive's 124-byte limit.
+- `internal/eleven/eleventest/eleventest.go`: `Requests()` counts every request, so a test can show nothing was called.
+- `internal/events/events.go`: `CodeClientInvalid` (`client_invalid`).
+- `internal/pipeline/pipeline.go`:
+  - `Options.Client`.
+  - `Drive` interface gains `EnsureClientFolder`.
+  - The client folder is looked up once per run right after `connectDrive` in the parse step, then cached; a failure fails every job at parse with Google's code, `drive_error` when none. A cancelled lookup is retried.
+  - The duplicate-title guard (rule 7). The old-folder warning becomes a job warning.
+  - `Result.Client` and `ClientFolderID`, and a human `Drive:     <client> / <title>` line.
+- `cmd/scriptcast/run.go`:
+  - `--client` is required.
+  - Checked right after the arguments and before the secrets store, the key or any network call, in a dry run too.
+  - Missing, empty, refused, or `--client` with no value gives `client_invalid`, job-less, exit 2.
+  - `googleConnector` now returns `*google.Drive` and sets `Warn`.
+- New `cmd/scriptcast/clients.go`: `scriptcast clients [--json]`, registered in `app.go` with its help line.
+- Tests: new `internal/google/clients_test.go` (14), `cmd/scriptcast/clients_test.go` (10), 2 new in `publish_test.go`. Existing run tests now pass `--client` and look for title folders inside the client folder. `live_test.go`: `TestLiveTwoRunsSameTitle` now publishes under a client (typed in another case on the second run) and checks the tagged listing.
+- Test hooks: `macos/Sources/Snapshots.swift` (SelfTest's dry run passes `--client "Self Test"`), `linux/scriptcast_gui.py` (`self.client`, passed as `--client=…` before `--` when set), `linux/test_gui.py` (sets it; expected argument lists include it).
+- `docs/PLAN.md`, `README.md`: see below.
+
+**Tests run**
+- `gofmt -l .`: empty. `go vet ./...`: clean for linux/amd64 and darwin/arm64.
+- `go test -race -count=1 ./...`: pass. 283 top-level tests pass (26 new); the 6 opt-in live tests are skipped.
+- "Done when":
+  - Name rules: `TestNormalizeClientName` (27 cases: spaces, tabs, no-break and ideographic spaces, case kept, Bengali, empty, only spaces or tabs, newline, CR, NUL, bell, ESC, DEL, U+0085 inside and at the edge, U+2028, U+2029, a C1 control, invalid UTF-8, exactly 100 code points (including 99 Bengali letters, 298 bytes), 100 after collapsing, 101). `TestSameClient`.
+  - Drive:
+    - `TestEnsureClientFolderExactMatch`.
+    - `…CaseDiffers`: reused, a log line, no create.
+    - `…CreatesWithTheProperty`.
+    - `…IgnoresUntaggedFolders`, for drive.file and full access: an old title folder, a hand-made one, another tag value, a trashed one and a nested one are all ignored.
+    - `…TwoMatchesUsesTheOldest`: a warning.
+    - `TestListClientFoldersPaginates`: 25 clients in pages of 10, `pageSize=100` on each request, the newest client found on page 3; and 150 clients in two pages.
+    - Also: under a parent, no duplicate after a lost create answer, bad names make no request, the fake's sharing violation, the query parser.
+  - End to end:
+    - `TestRunClientFoldersEndToEnd`: `--client "Acme Media"` with T1 and T2 produces `Root/Acme Media/{T1,T2}/{.mp3,.txt}`. Both links are the title folders. Every permission and both invites are on title folders. A second run with `"  acme   media "` reuses the folder (result `client` is "Acme Media", with the log line), and 3 folders are created in all.
+    - `TestRunClientFolderUnderTheParentFolder`: the client folder sits under `drive_parent_folder`, even with a same-named client folder at the root.
+  - CLI:
+    - `TestRunClientInvalid`: 10 bad forms, each with and without `--dry-run`. All give exit 2, one job-less `client_invalid`, 0 ElevenLabs requests and 0 Google requests.
+    - `TestClientsCommand`: only tagged, visible, untrashed folders directly under the parent, sorted ignoring case with the older of two same-named folders first, read over several pages. With `drive_parent_folder` set, only those under it. `"clients":[]` when there are none. Human output.
+    - `TestClientsCommandGoogleErrors`: no client or no token gives `google_not_connected`, exit 2, no request. A revoked token gives `google_reauth`, exit 1.
+  - Duplicate titles, `TestRunDuplicateTitles`: two "Ep 5" give job 1 failing at parse with the exact message, one TTS call, exit 1. A dry run with "Ep 5", "  EP 5 ", "Ep 6", "Ep 5" fails jobs 1 and 3. A later run of "Ep 5" updates the same folder.
+  - Also:
+    - `TestRunClientLookupFailureFailsEveryScriptAtParse`: one listing for two scripts, both fail with `drive_error`, no TTS; a revoked token gives `google_reauth` at parse.
+    - `TestRunLooksUpTheClientFolderOnce`: 3 scripts, 1 lookup.
+    - `TestRunWarnsAboutAnOlderTitleFolder`: the exact warning on job 0, the old folder untouched, no second warning.
+    - `TestPublishIntoClientFolder`, `TestPublishWarnsAboutAnOlderTitleFolder`.
+- Mutation checks: 18 mutants. 17 were caught:
+  - no duplicate-title guard; no caching;
+  - exact-case matching; sharing the client folder; no U+2028/U+2029 rule; no `nextPageToken` in `fields`; newest match instead of oldest;
+  - no property on create; warning even for client folders; no sort in `clients`; no property filter in the query;
+  - no whitespace collapsing; no missing-`--client` check; not passing the cached folder to Publish; dropping Publish warnings; no violation in the fake.
+  
+  One survived, and it changes nothing: removing the second, client-side check of the tag after the query already filtered on it.
+- Linux GUI: `python3 -m unittest linux/test_gui.py` offscreen with `SCRIPTCAST_REAL_CORE` set to this build: 11 pass (the real-core dry run passes `--client=Self Test`).
+- Smoke test of the built binary (scratch HOME, no keys): `run --dry-run --client "  acme   Media "` gives `"client":"acme Media"` and no `client_folder_id`. Without `--client`: `client_invalid`, exit 2. `clients` without Google: `google_not_connected`, exit 2. Help lists both.
+- Not run here: the CI macOS self-test (Swift compiles only on macOS; the change is one argument), and `TestLiveTwoRunsSameTitle` against real Drive.
+
+**Assumptions**
+- Name rule detail (recorded under rule 2 in PLAN.md):
+  - Text that is not UTF-8, or that holds any Cc control character other than tab (U+0085 included), U+2028 or U+2029, is refused.
+  - Then Unicode white space (`unicode.IsSpace`, so tab and no-break spaces too) is collapsed to one space and trimmed.
+  - The 100 limit counts code points after normalising.
+  - Format characters such as a zero-width space are not touched, so "Acme" and "Acme" followed by U+200B are different clients.
+- Matching normalises the white space of existing folder names too, so a folder renamed to "Acme  Media" in Drive still matches.
+- Duplicate titles: a title is claimed as soon as its script parses, so a later duplicate fails even if the first script fails later. Titles are compared with `strings.EqualFold`. The message names the client folder's actual name once found, else the typed name. The error has no code (no GUI button helps).
+- The client folder is created during the parse step of a real run, before any voiceover. A run that then fails at TTS can leave an empty client folder.
+- Warnings: several matching client folders → a job-less warning (it is about the run). Rule 8's old-folder warning → a job warning. The old-folder check ignores tagged client folders, and a failed check is only logged.
+- `clients` lists every tagged folder, including two that differ only in case (the older first). It does not merge them; the menu in Phase 12 can.
+- `--client` given as a flag with no value (`run FILE --client`) is `client_invalid`, not a generic usage error.
+
+**PLAN.md edits**
+- New section "Client folders (Phases 11 and 12)", as given, plus an "Exact rule, as built in Phase 11" note under rule 2.
+- "Goal and scope" step 3, and "The flow of each step": parse (duplicate titles, client folder lookup) and the Drive step (the layout, tag, matching, old-folder warning, sharing on the title folder only, output).
+- "API facts": a row for custom properties and files.list paging, checked in Google's docs; whether files.create takes `properties` is **verify live** with `TestLiveTwoRunsSameTitle`.
+- "Core CLI contract": `run --client NAME`, the `clients` row, `client`/`client_folder_id` in the result example and notes, `client_invalid` in the codes list, exit code 2 note.
+- "Build phases": a line pointing at the new section.
+- README: the Drive layout, same-title rules, `--client` in every `run` example, `scriptcast clients`.

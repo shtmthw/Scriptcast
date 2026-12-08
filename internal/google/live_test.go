@@ -114,16 +114,23 @@ func TestLiveTwoRunsSameTitle(t *testing.T) {
 		{randomBytes(t, 600_000), []byte("Live test, first run.\n")},
 		{randomBytes(t, 700_000), []byte("Live test, second run.\n")},
 	}
-	var folderID string
+	// The client folder is reused by later live runs; the second run types
+	// the name in another case, which must find the same folder (and checks
+	// the properties query on the real Drive).
+	clients := [2]string{"Scriptcast live test client", "SCRIPTCAST LIVE TEST CLIENT"}
+	var folderID, clientID string
 	for i, run := range runs {
-		res, err := d.Publish(ctx, PublishRequest{Title: title, Parent: parent, ShareMode: config.SharePrivate, Files: publishFiles(title, run[0], run[1])})
+		res, err := d.Publish(ctx, PublishRequest{Title: title, Client: clients[i], Parent: parent, ShareMode: config.SharePrivate, Files: publishFiles(title, run[0], run[1])})
 		if res != nil && folderID == "" {
-			folderID = res.FolderID
-			t.Logf("CREATED Drive folder %q: %s (delete it when done)", title, res.FolderURL)
-			fmt.Fprintf(os.Stderr, "scriptcast live test created Drive folder %q: %s\n", title, res.FolderURL)
+			folderID, clientID = res.FolderID, res.ClientFolderID
+			t.Logf("CREATED Drive folder %q / %q: %s (delete it when done)", res.ClientName, title, res.FolderURL)
+			fmt.Fprintf(os.Stderr, "scriptcast live test created Drive folder %q / %q: %s\n", res.ClientName, title, res.FolderURL)
 		}
 		if err != nil {
 			t.Fatalf("run %d: %v", i+1, err)
+		}
+		if res.ClientFolderID != clientID || res.ClientName != clients[0] {
+			t.Errorf("run %d: client folder %s %q, want %s %q", i+1, res.ClientFolderID, res.ClientName, clientID, clients[0])
 		}
 		if res.FolderCreated != (i == 0) {
 			t.Errorf("run %d: FolderCreated = %v", i+1, res.FolderCreated)
@@ -135,8 +142,21 @@ func TestLiveTwoRunsSameTitle(t *testing.T) {
 		}
 	}
 
+	cs, err := d.ListClientFolders(ctx, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tagged int
+	for _, c := range cs {
+		if c.ID == clientID && c.Properties[ClientPropertyKey] == ClientPropertyValue {
+			tagged++
+		}
+	}
+	if tagged != 1 {
+		t.Errorf("the client folder %s is not in the tagged listing (%d client folders)", clientID, len(cs))
+	}
 	folders, err := d.search(ctx, "name = "+QueryString(title)+" and mimeType = "+QueryString(FolderMimeType)+
-		" and "+QueryString(map[bool]string{true: parent, false: rootParent}[parent != ""])+" in parents and trashed = false", "checking")
+		" and "+QueryString(clientID)+" in parents and trashed = false", "checking")
 	if err != nil {
 		t.Fatal(err)
 	}
