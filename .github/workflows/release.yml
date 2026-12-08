@@ -102,25 +102,8 @@ jobs:
       - name: Build Scriptcast.app
         run: ZIP=1 scripts/build-macos.sh
       - name: App and core agree on the JSON (self-test, no account needed)
-        run: |
-          # It takes seconds. A hang fails within 2 minutes and prints what
-          # every thread was doing, instead of running until the job limit.
-          dist/Scriptcast.app/Contents/MacOS/Scriptcast --selftest "examples/Sample Episode.txt" &
-          pid=$!
-          for i in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-          if kill -0 "$pid" 2>/dev/null; then
-            echo "::error::the self-test is still running after 2 minutes"
-            ps -axo pid,ppid,stat,etime,command | grep -i '[s]criptcast' || true
-            sudo sample "$pid" 3 -file "$RUNNER_TEMP/selftest.sample.txt" >/dev/null 2>&1 || true
-            cat "$RUNNER_TEMP/selftest.sample.txt" 2>/dev/null || echo "sample failed"
-            for c in $(pgrep -P "$pid"); do
-              sudo sample "$c" 2 -file "$RUNNER_TEMP/child-$c.sample.txt" >/dev/null 2>&1 || true
-              cat "$RUNNER_TEMP/child-$c.sample.txt" 2>/dev/null || true
-            done
-            kill -9 "$pid"
-            exit 1
-          fi
-          wait "$pid"
+        # 30 runs: the hang seen on e483f13 came once in three launches.
+        run: scripts/ci-selftest.sh dist/Scriptcast.app/Contents/MacOS/Scriptcast "examples/Sample Episode.txt" 30
       - name: Launch the app
         run: |
           open dist/Scriptcast.app
