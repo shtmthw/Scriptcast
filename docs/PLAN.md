@@ -403,18 +403,18 @@ If the phase is too big to finish cleanly in one session, stop at a point where 
 
 ## Security checklist
 
-Walk this list in Phase 10, and again before every release.
+Walk this list in Phase 10, and again before every release. Walked on Dec 8, 2026 (Phase 10); the evidence is in docs/PROGRESS.md.
 
-- [ ] Secrets move only through stdin or the keychain. They never appear in argv, child-process env, logs, events or crash output, and tokens are redacted from upstream error text.
-- [ ] OAuth uses PKCE S256, a random `state` compared in constant time, a listener bound to `127.0.0.1` only, a single use, and a 5-minute timeout.
-- [ ] `drive.file` is the default scope; full Drive access only behind an explicit toggle.
-- [ ] Sharing grants the least access: viewer per email; link sharing only when a WhatsApp recipient needs it. The GUI shows which sharing was applied.
-- [ ] Release downloads are checked against `SHA256SUMS`; the installer lives in `main()`; nothing pipes into `sudo bash`; `sudo` is used only for pacman.
-- [ ] The Google client secret is injected at build time from CI secrets and never committed, even though Google treats desktop-app secrets as non-confidential.
-- [ ] Config and fallback secrets file are 0600 in 0700 directories; the plaintext fallback shows a warning.
-- [ ] Every HTTP client has timeouts, uses TLS, and never sets `InsecureSkipVerify`.
-- [ ] Scripts over 1 MB are refused. Titles are sanitised for local file names (`/`, NUL); Drive names keep the raw title.
-- [ ] Least-privilege credentials: an ElevenLabs key limited to TTS, voices and user read; a WhatsApp token from a system user with messaging permission only.
+- [x] Secrets move only through stdin or the keychain. They never appear in argv, child-process env, logs, events or crash output, and tokens are redacted from upstream error text. *(Both process spawners filter `SCRIPTCAST_SECRET_*`; the GUIs write secrets to stdin, tested in `linux/test_gui.py`; the build scripts pass the Google client in a deleted generated file, not argv; redaction tests for ElevenLabs, Google, WhatsApp and SMTP.)*
+- [x] OAuth uses PKCE S256, a random `state` compared in constant time, a listener bound to `127.0.0.1` only, a single use, and a 5-minute timeout. *(Phase 4 tests.)*
+- [x] `drive.file` is the default scope; full Drive access only behind an explicit toggle. *(`drive_full_access` defaults to false; a warning when it is on but the token lacks the scope.)*
+- [x] Sharing grants the least access: viewer per email; link sharing only when a WhatsApp recipient needs it. The GUI shows which sharing was applied. *(`result.sharing`, including Drive invites, is shown in both apps.)*
+- [x] Release downloads are checked against `SHA256SUMS`; the installer lives in `main()`; nothing pipes into `sudo bash`; `sudo` is used only for pacman. *(A tampered checksum installs nothing; tested here and in CI.)*
+- [x] The Google client secret is injected at build time from CI secrets and never committed, even though Google treats desktop-app secrets as non-confidential. *(Repository secrets `SCRIPTCAST_GOOGLE_CLIENT_ID/SECRET`; the generated file is in `.gitignore` and removed by a trap; `git grep` finds no secret-shaped strings.)*
+- [x] Config and fallback secrets file are 0600 in 0700 directories; the plaintext fallback shows a warning. *(Phase 1 tests; both apps show the banner with the KWallet hint.)*
+- [x] Every HTTP client has timeouts, uses TLS, and never sets `InsecureSkipVerify`. *(Three clients, all with dial, TLS, header and overall timeouts and TLS 1.2 minimum; plain http only to loopback for tests; SMTP requires STARTTLS or port 465 except to loopback and checks certificates.)*
+- [x] Scripts over 1 MB are refused. Titles are sanitised for local file names (`/`, NUL); Drive names keep the raw title. *(`SafeFileName`; fuzzing added: a non-UTF-8 file name can no longer become a title.)*
+- [x] Least-privilege credentials: an ElevenLabs key limited to TTS, voices and user read; a WhatsApp token from a system user with messaging permission only. *(Documented in docs/SETUP.md; enforced by the accounts, not the code.)*
 
 ## Risks and open decisions
 

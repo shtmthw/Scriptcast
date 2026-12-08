@@ -173,7 +173,7 @@ struct WhatsAppTab: View {
             }
             Section("Send test") {
                 HStack {
-                    TextField("Your number, e.g. +8801712345678", text: $testNumber)
+                    TextField("Number", text: $testNumber, prompt: Text("+8801712345678"))
                     Button("Send test") { Task { await state.testWhatsApp(testNumber) } }
                         .disabled(testNumber.isEmpty || state.busy != nil)
                 }
@@ -237,7 +237,7 @@ struct EmailTab: View {
             if mode == "smtp" {
                 Section("Send test") {
                     HStack {
-                        TextField("Address", text: $testAddress)
+                        TextField("Address", text: $testAddress, prompt: Text("you@example.com"))
                         Button("Send test") { Task { await state.testEmail(testAddress) } }
                             .disabled(testAddress.isEmpty || state.busy != nil)
                     }
@@ -277,7 +277,7 @@ struct GeneralTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Google Drive") {
-                TextField("Parent folder ID (empty: My Drive)", text: $parent)
+                TextField("Parent folder ID", text: $parent, prompt: Text("Empty: My Drive"))
                 Picker("Sharing", selection: $share) {
                     Text("Automatic: viewers by email; link sharing only for WhatsApp").tag("auto")
                     Text("Anyone with the link can view").tag("anyone_with_link")
@@ -285,7 +285,7 @@ struct GeneralTab: View {
                 }
             }
             Section("Recipients") {
-                TextField("Default country code, e.g. 880", text: $country)
+                TextField("Default country code", text: $country, prompt: Text("880"))
                 Text("Needed for numbers written with a leading 0, like 01712345678.")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -382,3 +382,165 @@ Built in the same session as Phase 5, after the owner made the end-of-phase hand
 
 **PLAN.md edits**
 - Core CLI contract: `parse FILE… [--json]`, one result per file.
+
+## 2026-12-08 · Phase 7: macOS app · done (a full run from the GUI and Settings connecting Google on a Mac are the owner's)
+
+**Files changed** (new unless noted)
+- `macos/Sources/`, Swift 5 mode, no macros (`ObservableObject` + `@Published`), macOS 14 target, Command Line Tools only:
+  - `Core.swift`: runs the core with `Process` + `Pipe`, reads `fileHandleForReading.bytes.lines`, decodes each event, writes secrets to stdin and closes it, and cancels with SIGTERM. Also the `Decodable` types for every result.
+  - `AppState.swift`: state and actions for scripts, voices, models, credits, the run, errors, results and every Settings action.
+  - `MainView.swift`, top to bottom:
+    - Drop zone and Open… (several `.txt`); each row shows title, characters, voice and recipients.
+    - Voice and Model pickers with "From file" first.
+    - WhatsApp and Email fields, prefilled from the headers.
+    - Estimate line; Check, Run and Cancel.
+    - Four step rows with SF Symbols (`circle`, spinner, `checkmark.circle.fill`, `xmark.octagon.fill`, `minus.circle` for skipped).
+    - Errors with the fix button per code (`google_reauth` → "Reconnect Google", `eleven_auth` → Accounts tab, …).
+    - Results: folder link, Copy link, Open in browser, Show MP3 in Finder, what was shared, each delivery.
+    - A collapsible log.
+  - `SettingsView.swift`: Settings (⌘,) with Accounts, WhatsApp, Email and General tabs, including client JSON import and Full Drive access.
+  - `ScriptcastApp.swift`.
+  - `Snapshots.swift`: `--screenshots DIR` draws the windows offscreen with demo data. `--selftest FILE` runs the bundled core's offline commands and checks every answer decodes.
+- `macos/Info.plist`; `assets/icon.svg`, `assets/AppIcon.icns`, `assets/icon-256.png`; `scripts/make-icons.py` renders them with Qt and writes the `.icns` without `iconutil`.
+- `scripts/build-macos.sh`: `swiftc -parse-as-library -O -swift-version 5 -target <arch>-apple-macos14.0` for arm64 and x86_64, `lipo`; the Go core for both arches, `lipo`; bundle; ad-hoc `codesign`; `ZIP=1` adds `Scriptcast-macos.zip` (ditto) and `scriptcast-darwin-universal.tar.gz`. The Google client goes into a deleted generated Go file, never argv.
+- `.github/workflows/release.yml`: CI for every push (completed in Phase 9). `.gitignore` gains the generated client file.
+
+**Two bugs found by CI, both from macOS file systems being case-insensitive**
+1. The plan's bundle had the GUI at `Contents/MacOS/Scriptcast` and the core at `Contents/MacOS/scriptcast`: the same file on APFS, so the core replaced the GUI. The core now lives in `Contents/Helpers/scriptcast` (the app, `install.sh` and PLAN.md updated).
+2. The build's temp folder had `Scriptcast-arm64` (Swift) and `scriptcast-arm64` (Go): the same file again. They are now named `gui-*` and `core-*`, and the build fails if the GUI and core are identical.
+- The first CI run looked green only because its launch check matched the wrong binary. The self-test caught it.
+
+**Tests run** (GitHub `macos-15` arm64 runner, Xcode 16 toolchain)
+- `go vet` and `go test ./...` on darwin pass.
+- `scripts/build-macos.sh` builds a universal (`x86_64 arm64`) GUI and core and passes `codesign --verify --deep --strict`. No Swift warnings after the lock fix.
+- `Scriptcast --selftest "examples/Sample Episode.txt"`: status, config, parse, dry run (results and step events) and the `eleven_auth` error all decode.
+- The app launches and keeps running for 10 s.
+- `--screenshots`: the main window (empty and after a run) and the four Settings tabs, printed base64 in the log and checked here. `screencapture` is not allowed on the runner, hence the in-app snapshots.
+- Not run (owner, on a Mac): a full run from the GUI with real accounts, Settings connecting Google, drag and drop, opening WhatsApp, and Show in Finder.
+
+**Assumptions**
+- Bundle ID `io.github.shtmthw.scriptcast`.
+- The last connected Google account is kept in UserDefaults for "Connected as …"; no secret.
+- The core is also looked for in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, for development runs outside a bundle.
+
+## 2026-12-08 · Phase 8: Arch app · done (makepkg -si, Breeze and KWallet on your desktop are the owner's)
+
+**Files changed** (new unless noted)
+- `linux/scriptcast_gui.py`: the PySide6 app (one module).
+  - The core runs through `QProcess`; stdout is buffered into lines, so the UI never blocks. Secrets are written to stdin, then the channel is closed.
+  - Main window, top to bottom:
+    - Scripts list with drag and drop, Open…, Remove, Clear.
+    - Voice and Model pickers ("From file" first).
+    - WhatsApp and Email fields, prefilled from the headers.
+    - Estimate line; Check (dry run), Run and Cancel (SIGTERM).
+    - Four step rows with progress.
+    - Errors with a fix button per code.
+    - Results: folder link, Copy link, Open in browser, Show MP3 in folder, what was shared, each delivery.
+    - A collapsible log.
+  - Settings dialog with Accounts, WhatsApp, Email and General tabs. It shows only whether a secret is stored and has Save/Remove buttons. Cloud API and SMTP fields are enabled only in their mode.
+  - A banner shows the plaintext-fallback warning with the KWallet hint.
+  - Core lookup: `$SCRIPTCAST_CORE`, then next to the GUI, then `../../bin` (covers `/usr/share/scriptcast` → `/usr/bin` and `~/.local/share/scriptcast` → `~/.local/bin`), then `..`, then PATH.
+  - `--screenshots DIR` renders the main window (empty and after a run) and each Settings tab with demo data.
+- `linux/scriptcast-gui` (launcher), `linux/scriptcast.desktop` (passes `desktop-file-validate`).
+- `linux/test_gui.py`: 9 tests against a fake core that records argv, stdin and environment, plus 1 against the real core (`SCRIPTCAST_REAL_CORE`).
+- `scripts/build-linux.sh`: `dist/scriptcast-linux-{amd64,arm64}.tar.gz` with a `bin/` + `share/` tree. The optional Google client goes into a generated Go file that is deleted afterwards, never into argv.
+- `packaging/arch/PKGBUILD`: from the tagged source tarball, following the Arch Go guidelines (PIE, `-trimpath`, `-mod=readonly`, `-modcacherw`, external linking, CGO flags exported). `check()` runs `go test ./...`. Installs the core, launcher, GUI, `.desktop`, icon, README and the sample.
+- `README.md`: install, first run, script format, CLI, building (Phase 9 content, needed by the PKGBUILD).
+- `internal/pipeline/pipeline_test.go` (changed): the sample is found by a relative path, because `-trimpath` removes source paths and the makepkg `check()` failed on it.
+
+**Tests run**
+- `python3 -m unittest linux/test_gui.py` (offscreen): 10 pass locally (PySide6 6.12.0, Python 3.14) and in CI (Ubuntu, PySide6-Essentials 6.12.1):
+  - The fake core checks refresh, the banner, parse and prefill, which recipient flags a run passes, step/error/result rendering with the "Reconnect Google" button, cancel in under 2.5 s, secrets only on stdin (never argv, never `SCRIPTCAST_SECRET_*` in the child's environment), config saving and screenshots.
+  - The real core checks status, config, parse of the sample and a dry run.
+- Screenshots: Fusion (CI) and Breeze (here, `QT_STYLE_OVERRIDE=Breeze`). Main window and all four tabs look right with Plasma's icons. CI prints them base64 in the log (no artifact action allowed).
+- `makepkg -f` on this Arch machine, from a `git archive` tarball named as the PKGBUILD expects: builds, `check()` passes and the package has the expected files. The core is a PIE. Dependencies: python, pyside6, libsecret, xdg-utils. From the extracted package, the GUI finds `/usr/bin/scriptcast` and the launcher works.
+- Not run (owner): `makepkg -si` (needs sudo), the app on the Plasma desktop, and secrets landing in KWallet.
+
+**Assumptions**
+- GUI-only state (the last connected Google account, for "Connected as …") goes in `$XDG_STATE_HOME/scriptcast/gui.json`; no secrets.
+- The PKGBUILD has `license=('LicenseRef-unknown')` and `sha256sums=('SKIP')`, because the repository has no LICENSE. **Owner:** choose a license. Run `updpkgsums` before publishing to the AUR. The Google client is not baked into the package (users import `client_secret.json`).
+- "Check" is the GUI's name for `run --dry-run`.
+
+## 2026-12-08 · Phase 9: installer, releases, docs · done (the public v0.1.0 tag and the one-liner on a fresh Mac and on Arch are the owner's)
+
+**Files changed** (new unless noted)
+- `install.sh`: everything inside `main()`, bash 3.2 safe, `set -euo pipefail`.
+  - Detects the OS and arch with `uname`.
+  - Release path: downloads the asset and `SHA256SUMS`, checks with `shasum -a 256` or `sha256sum`, and aborts on a mismatch.
+  - macOS: `ditto -x -k`; `/Applications`, else `~/Applications`; quits a running copy, removes any quarantine flag, links `~/.local/bin/scriptcast` and opens the app.
+  - Arch: `sudo pacman -S --needed --noconfirm` (stdin from `/dev/null`), and only for missing packages (`pacman -T`). Installs under `~/.local` with the `.desktop` `Exec` rewritten to an absolute path, then probes the Secret Service and shows the KWallet hint.
+  - Without a release, or with `SCRIPTCAST_FROM_SOURCE=1`: builds from the codeload tarball.
+    - macOS: asks for the Command Line Tools if missing; downloads Go 1.24.13 into a temp folder if needed, checking its SHA-256 from go.dev's JSON list.
+    - Arch: `go` from pacman.
+  - Other Linux distros: warns and tries the generic path.
+  - `--uninstall` keeps settings and keys and says where they are.
+  - Settings: `SCRIPTCAST_REPO`, `SCRIPTCAST_REF`, `SCRIPTCAST_FROM_SOURCE`; for tests, `SCRIPTCAST_RELEASE_URL`, `SCRIPTCAST_PREFIX`, `SCRIPTCAST_APP_DIR`, `SCRIPTCAST_NO_OPEN`.
+- `.github/workflows/release.yml` (only `actions/checkout`, `actions/setup-go` and `gh`):
+  - Jobs on every push: Go vet, gofmt, `go test -race` with `SCRIPTCAST_REQUIRE_FFMPEG=1`, Linux build; Linux GUI tests, screenshots, tarballs and the installer; macOS build, self-test, launch, the installer under `/bin/bash` 3.2, and screenshots.
+  - Release jobs:
+    1. Create a draft.
+    2. Build and upload the macOS assets (with the Google client from repository secrets) and the Linux assets.
+    3. Write `SHA256SUMS`.
+    4. Publish, for `v*` tags only.
+  - A manual run with `draft_release`, or a push whose message contains `[draft release]`, stops at the draft. `workflow_dispatch` works only once the file is on the default branch, and only Development may be pushed.
+- `docs/SETUP.md`: Google Cloud OAuth client (Desktop app, Drive API, `drive.file`, publish to avoid 7-day expiry, repository secrets or import), restricted ElevenLabs key, Meta Cloud API (test number, System User token, the `voiceover_ready` template, the `hello_world` check), SMTP app passwords, KWallet, releases and the live-test commands.
+- `README.md` (written in Phase 8): install, first run, script format, CLI, building.
+- `docs/PLAN.md`: installer settings, release assets, CI checks, repo layout.
+
+**Tests run**
+- Here (Arch, bash 5):
+  - Release path against a local server into a scratch prefix: installs, the core runs, the `.desktop` `Exec` is absolute, KWallet is detected.
+  - A tampered `SHA256SUMS` aborts with nothing installed.
+  - `--uninstall` removes exactly the installed files.
+  - `SCRIPTCAST_FROM_SOURCE=1 SCRIPTCAST_REF=Development` downloads, builds and installs.
+- CI, Ubuntu: the release path and uninstall pass.
+- CI, macOS `/bin/bash` 3.2.57: the release path (download, checksum, install into a temp Applications folder, link, `--selftest` of the installed app) and uninstall pass.
+- The draft release run is recorded in the handoff.
+- Not run (owner): tagging `v0.1.0` (a public release), and the one-liner from `main` on a fresh macOS user account and on Arch. The one-liner URL points at `main`, which does not have these files until Development is merged.
+
+**Assumptions**
+- The four release assets are `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz` (the core alone, for headless Macs), `scriptcast-linux-amd64.tar.gz` and `scriptcast-linux-arm64.tar.gz`, plus `SHA256SUMS`.
+- `releases/latest/download` ignores drafts, so the installer builds from source until a release is published.
+- Source builds are versioned `source-<ref>`.
+
+## 2026-12-08 · Phase 10: hardening · done (the real agency run is the owner's)
+
+**Files changed**
+- New fuzz targets: `internal/script/fuzz_test.go` (`FuzzParse`), `internal/eleven/fuzz_test.go` (`FuzzSplit`), `internal/deliver/fuzz_test.go` (`FuzzNormalizePhone`, `FuzzChatLink`), `internal/mp3/fuzz_test.go` (`FuzzParse`). The two failing inputs found are kept in `internal/script/testdata/fuzz/FuzzParse/` as seeds.
+- `internal/script/script.go`: fixes for both findings, below.
+- `internal/script/script_test.go`: `TestTitleFromABadFileName`, `TestInvisibleEdgesAreTrimmed`.
+- `cmd/scriptcast/run_test.go`: `TestRunTenMinuteHindiScript`.
+- `macos/Sources/AppState.swift`: `--` before file paths in `parse`.
+- `docs/PLAN.md`: security checklist ticked, with evidence.
+
+**Fuzzing**
+- Each target ran 60 s, and `FuzzParse` another 2 minutes after the fixes:
+  - `FuzzSplit`: about 1M executions, passes (no lost, reordered, oversized or padded chunk).
+  - `FuzzNormalizePhone`: 4M, passes (everything accepted is E.164).
+  - `FuzzChatLink`: 4.3M, passes.
+  - mp3 `FuzzParse`: 11.6M, passes (no panic; whatever parses also joins).
+  - script `FuzzParse`: 37M after the fixes, passes.
+- Two parser findings, both fixed:
+  1. A Linux file name that is not UTF-8 (`"\x81"`) became the title, and so the Drive folder name and JSON text. Now an error asks for a `title:` line. File names with control characters are refused the same way.
+  2. A file of a space and a byte order mark was accepted with the BOM as the whole script, an invisible text that would still be sent to ElevenLabs. Whitespace and invisible format characters (Unicode Cf: BOM, zero-width space and joiners) are now trimmed from both ends of the text, the title and header values. Zero-width joiners inside the text stay, because Bengali and Devanagari need them.
+
+**Security checklist** (walked item by item; PLAN.md has the ticks)
+- Every HTTP client has timeouts and TLS 1.2 minimum, and none sets `InsecureSkipVerify` (the three clients in eleven, google and deliver; checked by grep). SMTP requires STARTTLS or port 465 except to loopback, and checks certificates (`TestSMTPChecksTheCertificate`).
+- Only two places start processes: the keychain helpers and the URL opener. Both drop `SCRIPTCAST_SECRET_*` from the environment.
+  - The GUIs pass secrets on stdin only; `test_secrets_go_on_stdin_only` checks argv, stdin and environment.
+  - The build scripts put the Google client into a deleted generated file, not argv.
+  - `git grep` finds no Google, Meta or ElevenLabs secret-shaped strings outside test fakes.
+- `sudo` appears once in `install.sh`, for pacman. A tampered `SHA256SUMS` installs nothing (tested here and in CI).
+- One more argument-injection guard: the macOS app now puts `--` before file paths in `parse` (the Linux app already did).
+
+**The 10-minute Hindi script**
+- `TestRunTenMinuteHindiScript`, against the fakes: about 10,100 characters of Hindi go through the CLI.
+  - On `eleven_v3`: 3 requests of at most 5,000 characters, split at paragraph breaks; `language_code` `hi` on each; no stitching.
+  - On multilingual v2: stitched from the second request on, no `language_code`.
+  - The joined MP3 is valid and saved as `दस मिनट का एपिसोड.mp3` next to the script.
+- The real agency run (live ElevenLabs, Drive and WhatsApp with a real 10-minute script) is the owner's: see the handoff.
+
+**Tests run**
+- `gofmt -l .` clean; `go vet ./...` clean for linux/amd64 and darwin/arm64.
+- `go test -race ./...` passes.
+- `linux/test_gui.py`: 10 pass, with the real core.
