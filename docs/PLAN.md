@@ -302,7 +302,7 @@ curl -fsSL https://raw.githubusercontent.com/shtmthw/scriptcast/main/install.sh 
 - **macOS:** unzip with `ditto -x -k`, move `Scriptcast.app` to `/Applications` (fall back to `~/Applications`), link the core to `~/.local/bin/scriptcast`, then open the app.
 - **Arch:** run `sudo pacman -S --needed --noconfirm pyside6 libsecret xdg-utils`. `--noconfirm` is required because stdin is the piped script, and a pacman prompt would swallow the rest of it. Install under `~/.local`, register the `.desktop` file, probe the Secret Service.
 - Fallback when no release exists yet, or `SCRIPTCAST_FROM_SOURCE=1`: fetch the source tarball from `codeload.github.com` and build locally. macOS needs the Command Line Tools (run `xcode-select --install`, then rerun) and Go; if Go is missing, download the official tarball to a temp dir and check its SHA-256. Arch gets `go` from pacman.
-- Settings: `SCRIPTCAST_REPO`, `SCRIPTCAST_REF`, `SCRIPTCAST_FROM_SOURCE`, and `--uninstall`.
+- Settings: `SCRIPTCAST_REPO`, `SCRIPTCAST_REF`, `SCRIPTCAST_FROM_SOURCE`, and `--uninstall`. Added in Phase 9 for tests: `SCRIPTCAST_RELEASE_URL` (where the assets are), `SCRIPTCAST_PREFIX` (Linux, default `~/.local`), `SCRIPTCAST_APP_DIR` (macOS) and `SCRIPTCAST_NO_OPEN`.
 - On other Linux distros, warn and try the generic path.
 
 ### CI: `.github/workflows/release.yml`
@@ -311,6 +311,8 @@ Use only `actions/checkout`, `actions/setup-go` and the preinstalled `gh` CLI, t
 
 - Every push and PR: `go vet`, `go test ./...`, Linux build, and a macOS runner build of the app. The macOS job is the only place Swift compiles, so it must run on every change.
 - Tag `v*`: core for darwin arm64 and amd64 merged with `lipo`; Swift built for both arches into a universal app; ad-hoc sign; zip with `ditto`. Linux amd64 and arm64 tarballs (core, GUI, `.desktop`, icon). Write `SHA256SUMS`, then `gh release create`.
+- The four assets (Phase 9): `Scriptcast-macos.zip`, `scriptcast-darwin-universal.tar.gz` (the core alone, for headless Macs), `scriptcast-linux-amd64.tar.gz`, `scriptcast-linux-arm64.tar.gz`, plus `SHA256SUMS`. Jobs pass assets through the release with `gh` (no artifact actions): create a draft, upload from the macOS and Linux jobs, add `SHA256SUMS`, then publish (tags only). A manual run with `draft_release`, or a push whose message contains `[draft release]`, stops at the draft.
+- CI also runs the Linux GUI tests offscreen (against a fake core and the real one), the macOS app's `--selftest` (the app and the core agree on the JSON), both apps' `--screenshots` (base64 in the log), and the installer against a local server on Ubuntu and under macOS's `/bin/bash` 3.2.
 - Google client ID and secret come from repo secrets into `-ldflags` for release builds only.
 
 ## Repo layout
@@ -335,13 +337,15 @@ scriptcast/
     google/                   OAuth loopback + PKCE, token refresh, Drive REST
     deliver/                  phone normalising, WhatsApp Cloud API, click-to-chat, SMTP
     pipeline/                 runs the four steps, batch, cancel
-  macos/Sources/*.swift       SwiftUI app
+  macos/Sources/*.swift       SwiftUI app (Snapshots.swift: --screenshots and --selftest for CI)
   macos/Info.plist
   linux/scriptcast_gui.py     PySide6 app
+  linux/scriptcast-gui        launcher (finds ../share/scriptcast/scriptcast_gui.py)
   linux/scriptcast.desktop
-  assets/icon.svg, AppIcon.icns
+  linux/test_gui.py           GUI tests (fake core, real core)
+  assets/icon.svg, AppIcon.icns, icon-256.png
   packaging/arch/PKGBUILD
-  scripts/build-macos.sh, build-linux.sh
+  scripts/build-macos.sh, build-linux.sh, make-icons.py
   install.sh
   examples/Sample Episode.txt
   .github/workflows/release.yml

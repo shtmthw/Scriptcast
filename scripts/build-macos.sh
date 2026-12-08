@@ -44,12 +44,14 @@ main() {
 	write_client_file "$GEN"
 	local build="$BUILD"
 
+	# Intermediate names differ by more than case: macOS disks are usually
+	# case-insensitive, so Scriptcast-arm64 and scriptcast-arm64 would collide.
 	echo "==> Swift GUI (arm64, x86_64)"
 	local arch
 	for arch in arm64 x86_64; do
 		xcrun --sdk macosx swiftc -parse-as-library -O -swift-version 5 \
 			-module-name Scriptcast -target "$arch-apple-macos14.0" \
-			macos/Sources/*.swift -o "$build/Scriptcast-$arch"
+			macos/Sources/*.swift -o "$build/gui-$arch"
 	done
 
 	echo "==> Go core (arm64, amd64)"
@@ -57,7 +59,7 @@ main() {
 	local goarch
 	for goarch in arm64 amd64; do
 		CGO_ENABLED=0 GOOS=darwin GOARCH="$goarch" go build -trimpath -ldflags "$ldflags" \
-			-o "$build/scriptcast-$goarch" ./cmd/scriptcast
+			-o "$build/core-$goarch" ./cmd/scriptcast
 	done
 
 	echo "==> Bundle"
@@ -66,8 +68,11 @@ main() {
 	# The core goes in Contents/Helpers: on the default case-insensitive file
 	# system, a core in Contents/MacOS would be the same file as the GUI.
 	mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-	lipo -create "$build/Scriptcast-arm64" "$build/Scriptcast-x86_64" -output "$app/Contents/MacOS/Scriptcast"
-	lipo -create "$build/scriptcast-arm64" "$build/scriptcast-amd64" -output "$app/Contents/Helpers/scriptcast"
+	lipo -create "$build/gui-arm64" "$build/gui-x86_64" -output "$app/Contents/MacOS/Scriptcast"
+	lipo -create "$build/core-arm64" "$build/core-amd64" -output "$app/Contents/Helpers/scriptcast"
+	if cmp -s "$app/Contents/MacOS/Scriptcast" "$app/Contents/Helpers/scriptcast"; then
+		die "the GUI and the core are the same file (a case-insensitive name clash)"
+	fi
 	cp macos/Info.plist "$app/Contents/Info.plist"
 	plutil -replace CFBundleShortVersionString -string "$plist_version" "$app/Contents/Info.plist"
 	plutil -replace CFBundleVersion -string "$plist_version" "$app/Contents/Info.plist"

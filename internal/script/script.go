@@ -110,16 +110,21 @@ func Parse(name string, data []byte) (*Script, error) {
 		}
 	}
 
-	s.Text = strings.TrimSpace(strings.Join(body, "\n"))
+	s.Text = trimBlank(strings.Join(body, "\n"))
 	if s.Text == "" {
 		return fail(0, "has no script text")
 	}
 	s.Characters = Characters(s.Text)
 
 	if s.Title == "" {
-		s.Title = strings.TrimSpace(titleFromFileName(base))
+		s.Title = trimBlank(titleFromFileName(base))
 		if s.Title == "" {
 			return fail(0, `has no title: add a "title:" line above "---" or rename the file`)
+		}
+		// Found by FuzzParse: a Linux file name need not be UTF-8, and the
+		// title becomes a Drive folder name and JSON text.
+		if !utf8.ValidString(s.Title) || strings.ContainsFunc(s.Title, unicode.IsControl) {
+			return fail(0, `has a file name that is not plain text, so it cannot be the title: add a "title:" line above "---" or rename the file`)
 		}
 	}
 	return s, nil
@@ -226,7 +231,16 @@ func splitKey(line string) (key, value string, isKey bool) {
 			return "", "", false
 		}
 	}
-	return k, strings.TrimSpace(v), true
+	return k, trimBlank(v), true
+}
+
+// trimBlank trims whitespace and invisible format characters (a stray
+// byte order mark, zero-width spaces) from both ends. FuzzParse found a
+// script whose whole text was a byte order mark after a space. Format
+// characters inside the text stay: Bengali and Devanagari need the
+// zero-width joiners.
+func trimBlank(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) })
 }
 
 func (s *Script) apply(fields []field) *Error {

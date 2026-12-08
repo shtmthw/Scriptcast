@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shtmthw/scriptcast/internal/config"
 	"github.com/shtmthw/scriptcast/internal/deliver/smtptest"
@@ -673,4 +674,62 @@ wait:
 		t.Errorf("last %+v", last)
 	}
 	t.Logf("exited %s after SIGTERM", elapsed.Round(time.Millisecond))
+}
+
+// Phase 10, mechanically: a script of about ten minutes of Hindi speech
+// (~9,500 characters) is split into two requests, stitched, joined into one
+// MP3 and filed. The real-account run is the owner's.
+func TestRunTenMinuteHindiScript(t *testing.T) {
+	w := newWorld(t, nil)
+	para := "आज हम एजेंटिक एआई के बारे में बात करेंगे। एक भाषा मॉडल अपने आप केवल टेक्स्ट लिख सकता है, लेकिन टूल कॉलिंग से वह प्रोग्राम से काम करवा सकता है। "
+	var b strings.Builder
+	b.WriteString("title: दस मिनट का एपिसोड\nvoice: Hindi Narrator\nlanguage: hi\nmodel: eleven_v3\n---\n")
+	for i := 0; b.Len() < 26000; i++ {
+		b.WriteString(para)
+		if i%6 == 5 {
+			b.WriteString("\n\n")
+		}
+	}
+	file := w.script("long.txt", b.String())
+	code, out, errOut := w.h.run("", "run", "--json", file)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	res := results(runEvents(t, out))[0]
+	calls := w.eleven.Calls()
+	if res.Characters < 9000 || res.Requests < 2 || res.Requests != len(calls) {
+		t.Errorf("characters %d, requests %d, TTS calls %d", res.Characters, res.Requests, len(calls))
+	}
+	for i, c := range calls {
+		// eleven_v3 takes language_code and no stitching; every chunk fits.
+		if c.ModelID != "eleven_v3" || c.HasPreviousRequestIDs || c.LanguageCode != "hi" || utf8.RuneCountInString(c.Text) > 5000 {
+			t.Errorf("call %d: model %s, stitched %v, language %q, %d characters", i, c.ModelID, c.HasPreviousRequestIDs, c.LanguageCode, utf8.RuneCountInString(c.Text))
+		}
+	}
+	local, err := os.ReadFile(res.MP3Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := mp3.Parse(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Frames < 2 {
+		t.Errorf("joined MP3 has %d frames", a.Frames)
+	}
+	if filepath.Base(res.MP3Path) != "दस मिनट का एपिसोड.mp3" {
+		t.Errorf("mp3 name %q", res.MP3Path)
+	}
+
+	// The same script on multilingual v2: stitched, no language_code.
+	before := len(w.eleven.Calls())
+	if code, out, errOut := w.h.run("", "run", "--json", "--model", "eleven_multilingual_v2", file); code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	calls = w.eleven.Calls()[before:]
+	for i, c := range calls {
+		if c.HasLanguageCode || (i > 0) != c.HasPreviousRequestIDs {
+			t.Errorf("multilingual call %d: language %v, stitched %v", i, c.HasLanguageCode, c.HasPreviousRequestIDs)
+		}
+	}
 }

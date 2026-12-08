@@ -174,7 +174,7 @@ final class AppState: ObservableObject {
         let paths = urls.filter { $0.isFileURL }.map { $0.path }
             .filter { p in !scripts.contains { $0.preview.file == p } }
         guard !paths.isEmpty else { return }
-        let out = await Core().run(["parse", "--json"] + paths)
+        let out = await Core().run(["parse", "--json", "--"] + paths)
         let previews = out.results(Preview.self)
         scripts.append(contentsOf: previews.map { ScriptItem(preview: $0) })
         for e in out.events where e.type == "error" {

@@ -305,3 +305,27 @@ func TestCharacters(t *testing.T) {
 		}
 	}
 }
+
+// Found by FuzzParse: a file name that is not UTF-8 cannot be the title.
+func TestTitleFromABadFileName(t *testing.T) {
+	for _, name := range []string{"\x81.txt", "ep\x01.txt"} {
+		if _, err := Parse(name, []byte("text")); err == nil || !strings.Contains(err.Error(), "not plain text") {
+			t.Errorf("Parse(%q) err = %v", name, err)
+		}
+	}
+	// A header title makes the file name irrelevant.
+	if s, err := Parse("\x81.txt", []byte("title: Fine\n---\ntext")); err != nil || s.Title != "Fine" {
+		t.Errorf("header title: %+v %v", s, err)
+	}
+}
+
+// Found by FuzzParse: invisible characters at the edges are not script text.
+func TestInvisibleEdgesAreTrimmed(t *testing.T) {
+	if _, err := Parse("a.txt", []byte(" \xef\xbb\xbf ")); err == nil {
+		t.Error("a script of only a byte order mark was accepted")
+	}
+	s, err := Parse("a.txt", []byte("title: \u200bT\u200b\n---\n\xef\xbb\xbfक्\u200dष\u200b"))
+	if err != nil || s.Title != "T" || s.Text != "क्\u200dष" {
+		t.Errorf("got %+v %v", s, err)
+	}
+}
